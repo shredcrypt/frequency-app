@@ -1,0 +1,85 @@
+import Foundation
+
+/// Where this copy of Frequency keeps its files. The test app is a separate empty app.
+/// It must not read the real app's chats, saved keys, or log.
+enum AppHome {
+    static let testBundleID = "local.frequency.testapp"
+
+    static func isTestApp(_ bundleID: String) -> Bool { bundleID == testBundleID }
+
+    /// A web link sent by the empty test app must not open in the real app. Launching or quitting
+    /// the test app was handing Frequency a link and switching the page you were on.
+    static func shouldOpenLink(fromBundleID sender: String?) -> Bool {
+        sender != testBundleID
+    }
+
+    static func supportFolder(bundleID: String) -> String {
+        isTestApp(bundleID) ? "FrequencyTest" : "Frequency"
+    }
+
+    static func logFolder(bundleID: String) -> String {
+        isTestApp(bundleID) ? "FrequencyTest" : "Frequency"
+    }
+
+    static func keychainService(bundleID: String) -> String {
+        isTestApp(bundleID) ? "Frequency test keys" : "Frequency keys"
+    }
+
+    /// The real apps keep secrets in the Keychain. The empty test app holds nothing personal, so its
+    /// keys live in a file in its own folder: a rebuilt test app never asks for the Mac password.
+    static func keepsKeysInKeychain(bundleID: String) -> Bool { !isTestApp(bundleID) }
+
+    static let testKeysFileName = "test-keys.json"
+
+    static var bundleID: String { Bundle.main.bundleIdentifier ?? "" }
+
+    /// `~/Library/Application Support/Frequency` or `…/FrequencyTest`. Every file the app owns
+    /// goes through here, so the test app can never read or write the real library.
+    static func supportURL(bundleID: String) -> URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return base.appendingPathComponent(supportFolder(bundleID: bundleID), isDirectory: true)
+    }
+
+    /// `~/Library/Logs/Frequency` or `…/FrequencyTest` on the Mac. The iPhone app keeps the same
+    /// folder name inside its own Library.
+    static func logsURL(bundleID: String) -> URL {
+        #if os(iOS)
+        let base = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+        return base.appendingPathComponent("Logs/\(logFolder(bundleID: bundleID))", isDirectory: true)
+        #else
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/\(logFolder(bundleID: bundleID))", isDirectory: true)
+        #endif
+    }
+
+    /// A cache folder named after the bundle, so two copies never share saved pages or images.
+    static func cachesURL(bundleID: String) -> URL {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        return base.appendingPathComponent(isTestApp(bundleID) ? supportFolder(bundleID: bundleID) : bundleID,
+                                           isDirectory: true)
+    }
+
+    /// The test app's Stream data stays separate too; the real app keeps its old folder so saved
+    /// responses are not lost.
+    static func streamSupportURL(bundleID: String) -> URL {
+        if isTestApp(bundleID) {
+            return supportURL(bundleID: bundleID).appendingPathComponent("Stream", isDirectory: true)
+        }
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return base.appendingPathComponent("LeanStream", isDirectory: true)
+    }
+
+    static func streamCachesURL(bundleID: String) -> URL {
+        if isTestApp(bundleID) {
+            return cachesURL(bundleID: bundleID).appendingPathComponent("Stream", isDirectory: true)
+        }
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        return base.appendingPathComponent("local.leanstream.app", isDirectory: true)
+    }
+
+    /// Stream's saved settings suite. The real app keeps the old suite so the sign-in and volume
+    /// survive; the test app gets its own, so it can never change the real app's Stream settings.
+    static func streamDefaultsSuite(bundleID: String) -> String {
+        isTestApp(bundleID) ? "local.frequency.testapp.stream" : "local.leanstream.app"
+    }
+}

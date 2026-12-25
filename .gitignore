@@ -1,0 +1,11 @@
+build/
+DerivedData/
+Frequency.xcodeproj/
+third_party/sqlcipher-src/
+third_party/sqlcipher-build/
+third_party/sqlcipher/
+third_party/libsignal/
+.DS_Store
+__pycache__/
+.frequency-rebuild-needed
+*.env

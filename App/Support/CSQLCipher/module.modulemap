@@ -1,0 +1,5 @@
+module CSQLCipher [system] {
+    header "../../../third_party/sqlcipher/include/sqlite3.h"
+    link "sqlite3"
+    export *
+}

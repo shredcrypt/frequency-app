@@ -1,0 +1,264 @@
+name: Frequency
+options:
+  deploymentTarget:
+    macOS: "14.0"
+    iOS: "18.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Manual
+    # "-" = signed on this Mac only. scripts/install.sh passes your Apple Development certificate when Xcode has one.
+    CODE_SIGN_IDENTITY: "-"
+    PROVISIONING_PROFILE_SPECIFIER: ""
+    ENABLE_HARDENED_RUNTIME: NO
+    SWIFT_VERSION: "5.0"
+    # scripts/install.sh gives every build its own numbers.
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    MACOSX_DEPLOYMENT_TARGET: "14.0"
+    ARCHS: arm64
+    ONLY_ACTIVE_ARCH: YES
+    DEAD_CODE_STRIPPING: YES
+    GENERATE_INFOPLIST_FILE: NO
+targets:
+  IMessageAgent:
+    type: tool
+    platform: macOS
+    sources: [IMessageAgent]
+    settings:
+      base:
+        PRODUCT_NAME: IMessageAgent
+        PRODUCT_BUNDLE_IDENTIFIER: local.frequency.imessage-agent
+        CODE_SIGN_ENTITLEMENTS: IMessageAgent/IMessageAgent.entitlements
+        INFOPLIST_FILE: IMessageAgent/Info.plist
+        CREATE_INFOPLIST_SECTION_IN_BINARY: YES
+        SKIP_INSTALL: YES
+  Frequency:
+    type: application
+    platform: macOS
+    sources:
+      - path: App
+        excludes: ["Support/CSQLCipher/*", "AppIcon.icon", "AppIcon.icon/**", "AppIconTest.icon", "AppIconTest.icon/**", "Stream/Service/*"]
+      # New-style (Icon Composer) icon: newer macOS uses it for notifications, Dock and Spotlight.
+      - path: App/AppIcon.icon
+        type: file
+        buildPhase: resources
+      - path: Shared
+    dependencies:
+      - target: IMessageAgent
+        link: false
+        embed: false
+      - target: StreamPlayer
+        link: false
+        embed: true
+    settings:
+      base:
+        PRODUCT_NAME: Frequency
+        PRODUCT_BUNDLE_IDENTIFIER: local.frequency.app
+        APP_DISPLAY_NAME: Frequency
+        INFOPLIST_FILE: App/Info.plist
+        CODE_SIGN_ENTITLEMENTS: App/Frequency.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: App/Stream/StreamBridging.h
+        HEADER_SEARCH_PATHS: "$(PROJECT_DIR)/Vendor/Stream/include"
+        SWIFT_INCLUDE_PATHS: $(SRCROOT)/App/Support/CSQLCipher
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/third_party/sqlcipher/lib
+        OTHER_LDFLAGS: ["-framework", "Security"]
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    preBuildScripts:
+      - name: Build SQLCipher
+        script: |
+          [ -f "$SRCROOT/third_party/sqlcipher/lib/libsqlite3.a" ] || "$SRCROOT/scripts/build-sqlcipher.sh"
+        basedOnDependencyAnalysis: false
+    postBuildScripts:
+      - name: Embed core and iMessage helper
+        script: |
+          set -e
+          HELPERS="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
+          mkdir -p "$HELPERS"
+          "$SRCROOT/scripts/build-core.sh" "$HELPERS/frequency-core" "$EXPANDED_CODE_SIGN_IDENTITY"
+          ditto "$BUILT_PRODUCTS_DIR/IMessageAgent" "$HELPERS/IMessageAgent"
+        basedOnDependencyAnalysis: false
+      - name: Bundle mpv for Stream
+        script: |
+          set -e
+          # Stream's video engine loads libmpv from the app bundle, never from Homebrew at runtime.
+          if [ -f /opt/homebrew/opt/mpv/lib/libmpv.2.dylib ] && [ -n "$EXPANDED_CODE_SIGN_IDENTITY" ]; then
+            python3 "$SRCROOT/App/Stream/Service/bundle-mpv.py" "$TARGET_BUILD_DIR/$FULL_PRODUCT_NAME" "$EXPANDED_CODE_SIGN_IDENTITY"
+          else
+            echo "note: libmpv not bundled (Homebrew mpv or signing identity unavailable); Stream video will show a plain message if opened"
+          fi
+        basedOnDependencyAnalysis: false
+  FrequencyTest:
+    # Empty twin of Frequency. Its own bundle id, library, and saved keys. Never install this over
+    # /Applications/Frequency.app. It exists so a change can be tried here before the real app.
+    type: application
+    platform: macOS
+    sources:
+      - path: App
+        excludes: ["Support/CSQLCipher/*", "AppIcon.icon", "AppIcon.icon/**", "AppIconTest.icon", "AppIconTest.icon/**", "Stream/Service/*"]
+      # Its own logo, with TEST written on it.
+      - path: App/AppIconTest.icon
+        type: file
+        buildPhase: resources
+      - path: Shared
+    dependencies:
+      # No IMessageAgent: the test app runs without iMessage (core gets --no-imessage).
+      - target: StreamPlayer
+        link: false
+        embed: true
+    settings:
+      base:
+        PRODUCT_NAME: FrequencyTest
+        PRODUCT_BUNDLE_IDENTIFIER: local.frequency.testapp
+        APP_DISPLAY_NAME: Frequency Test
+        INFOPLIST_FILE: App/Info.plist
+        CODE_SIGN_ENTITLEMENTS: App/Frequency.entitlements
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        DEVELOPMENT_TEAM: ""
+        ENABLE_HARDENED_RUNTIME: NO
+        SWIFT_OBJC_BRIDGING_HEADER: App/Stream/StreamBridging.h
+        HEADER_SEARCH_PATHS: "$(PROJECT_DIR)/Vendor/Stream/include"
+        SWIFT_INCLUDE_PATHS: $(SRCROOT)/App/Support/CSQLCipher
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/third_party/sqlcipher/lib
+        OTHER_LDFLAGS: ["-framework", "Security"]
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIconTest
+    preBuildScripts:
+      - name: Build SQLCipher
+        script: |
+          [ -f "$SRCROOT/third_party/sqlcipher/lib/libsqlite3.a" ] || "$SRCROOT/scripts/build-sqlcipher.sh"
+        basedOnDependencyAnalysis: false
+    postBuildScripts:
+      - name: Embed core
+        script: |
+          set -e
+          HELPERS="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
+          mkdir -p "$HELPERS"
+          rm -f "$HELPERS/IMessageAgent"
+          "$SRCROOT/scripts/build-core.sh" "$HELPERS/frequency-core" "$EXPANDED_CODE_SIGN_IDENTITY"
+        basedOnDependencyAnalysis: false
+      - name: Bundle mpv for Stream
+        script: |
+          set -e
+          if [ -f /opt/homebrew/opt/mpv/lib/libmpv.2.dylib ] && [ -n "$EXPANDED_CODE_SIGN_IDENTITY" ]; then
+            python3 "$SRCROOT/App/Stream/Service/bundle-mpv.py" "$TARGET_BUILD_DIR/$FULL_PRODUCT_NAME" "$EXPANDED_CODE_SIGN_IDENTITY"
+          else
+            echo "note: libmpv not bundled; Stream video will show a plain message if opened"
+          fi
+        basedOnDependencyAnalysis: false
+      # The test app must not register for web links. Doing so makes macOS hand those links to
+      # Frequency when the test app opens or quits, which yanks the page the person is using.
+      - name: Drop web-link registration
+        script: |
+          set -e
+          PLIST="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Info.plist"
+          /usr/libexec/PlistBuddy -c "Delete :CFBundleURLTypes" "$PLIST" 2>/dev/null || true
+          codesign --force --sign - "$TARGET_BUILD_DIR/$FULL_PRODUCT_NAME"
+        basedOnDependencyAnalysis: false
+  StreamPlayer:
+    # The lean mpv engine for Stream. It lives inside Frequency.app/XPCServices and only exists
+    # while a video is open, so its memory goes back to macOS in full when playback stops.
+    type: xpc-service
+    platform: macOS
+    sources:
+      - path: App/Stream/Service
+        excludes: ["Info.plist", "bundle-mpv.py"]
+      - path: App/Stream/StreamPlayerProtocol.swift
+    settings:
+      base:
+        PRODUCT_NAME: StreamPlayer
+        PRODUCT_BUNDLE_IDENTIFIER: local.leanstream.app.player
+        INFOPLIST_FILE: App/Stream/Service/Info.plist
+        CODE_SIGN_ENTITLEMENTS: App/Stream/Service/StreamPlayer.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: App/Stream/StreamBridging.h
+        HEADER_SEARCH_PATHS: "$(PROJECT_DIR)/Vendor/Stream/include"
+        SKIP_INSTALL: YES
+  FrequencyPhone:
+    # The iPhone app: a light remote for Frequency on the Mac (plus Fansly, and Fanvue while the Mac sleeps).
+    type: application
+    platform: iOS
+    sources:
+      - path: Phone
+      - path: Shared
+      - path: App/AppIcon.icon
+        type: file
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_NAME: Frequency
+        PRODUCT_BUNDLE_IDENTIFIER: local.frequency.phone
+        INFOPLIST_FILE: Phone/Info.plist
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "Apple Development"
+        PROVISIONING_PROFILE_SPECIFIER: ""
+        ENABLE_HARDENED_RUNTIME: NO
+        TARGETED_DEVICE_FAMILY: "1"
+        IPHONEOS_DEPLOYMENT_TARGET: "18.0"
+        SDKROOT: iphoneos
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_VERSION: "5.0"
+  FrequencyTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests
+      - path: App/Browser/BrowserSitePolicy.swift
+      - path: App/Browser/BrowserSuggest.swift
+      - path: App/Browser/BrowserOpenTabRelay.swift
+      - path: App/Browser/ClosedTabs.swift
+      - path: App/Model/ScheduleTime.swift
+      - path: App/Mail/MailBodySizing.swift
+      - path: App/Mail/FromOptions.swift
+      - path: App/Store/Account.swift
+      - path: Shared/AppHome.swift
+      - path: Shared/NewestInView.swift
+      - path: App/Model/NotifyRoute.swift
+      - path: App/Model/NotificationSoundPolicy.swift
+      - path: App/UI/SettingsSearch.swift
+      - path: App/AI/AIDraftLogic.swift
+      - path: App/UI/StudioLogic.swift
+      - path: App/UI/WindowShortcuts.swift
+      - path: App/UI/TabLayout.swift
+      - path: App/Mail/ComposerDraftStore.swift
+      - path: App/Support/AppLog.swift
+      - path: App/Support/UsageTelemetry.swift
+      - path: App/UI/TypingQuiet.swift
+      - path: App/Web/PageMount.swift
+      - path: App/Web/MediaLockWebView.swift
+      - path: App/Web/TunnelPolicy.swift
+      - path: App/Agent/AgentJob.swift
+      - path: App/Agent/InstagramSight.swift
+      - path: App/Agent/AgentSummary.swift
+      - path: App/Browser/AutoFillLogic.swift
+      - path: App/Model/SendErrorText.swift
+      - path: App/Model/SendProgressText.swift
+      - path: App/Model/WhatsAppPhone.swift
+      - path: App/UI/PasteLogic.swift
+      - path: App/UI/TabPlacement.swift
+      - path: App/UI/TabDropLogic.swift
+      - path: App/Shrink/ShrinkPlan.swift
+      - path: App/Shrink/ShrinkEngine.swift
+      - path: App/Clean/CleanEngine.swift
+      - path: App/Clean/CleanForensics.swift
+      - path: App/Clean/CleanMetadata.swift
+      - path: App/Support/UpdateLogic.swift
+      - path: App/Stream/StreamPlaybackPolicy.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: local.frequency.tests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        DEVELOPMENT_TEAM: ""
+        PROVISIONING_PROFILE_SPECIFIER: ""
+        ENABLE_HARDENED_RUNTIME: NO
+        SWIFT_VERSION: "5.0"
+        MACOSX_DEPLOYMENT_TARGET: "14.0"
+    scheme:
+      testTargets:
+        - FrequencyTests
+

@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Not App-Sandboxed: a sandboxed helper is its own app to macOS privacy controls, so the Full Disk
+	     Access you give Frequency would not cover it. Instead the helper sandboxes ITSELF at launch with a
+	     profile that denies all networking (see NoNetwork.swift): it can read Messages, but can't send
+	     anything anywhere. -->
+	<key>com.apple.security.automation.apple-events</key><true/>
+	<key>com.apple.security.personal-information.addressbook</key><true/>
+</dict>
+</plist>

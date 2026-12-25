@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""MCP server so an AI tool can ask Frequency to read a page without bringing the window forward."""
+import json
+import os
+import subprocess
+import sys
+import threading
+
+AGENT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frequency-agent.sh")
+
+TOOLS = [
+    {
+        "name": "frequency_accounts",
+        "description": "List Fansly and Instagram accounts in Frequency, plus open tabs (profile2, profile3 and profile4 flags say which isolated account a tab uses). Does not switch tabs, bring Frequency forward, or open Frequency if it is closed.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "frequency_read",
+        "description": "Read a signed-in page in an invisible window. The tab the person is using is left alone, and Frequency is not brought forward. site is web (any https page, with the sign-ins of normal Frequency tabs), profile2, profile3 or profile4 (the extra browser profiles: each has its own sign-ins, any https page; on profile3 and profile4 a login page, captcha or code check opens a window for the person, and this call waits up to wait seconds for Done, then returns handedOff and userNote), fansly, or instagram. account (fansly/instagram only) is the sidebar number (1, 2) or the account name. url must be https; for fansly/instagram it must be on that site. steps are visible button or tab labels to press, in order, such as Statistics, Content, Timeline, 7 days. script is an optional JavaScript expression whose value is returned instead of the page text (it runs before the picture, so it can scroll). shot true also saves a 1100 px wide JPEG of the page and returns its path in shot. clicks are real mouse clicks (the site sees them as the person's own, unlike steps), done after steps and before script: each is a CSS selector, or 'selector|exact text' such as '[role=dialog] button|Reply'. waitText waits (up to max(hold,15) s) until the page text contains it and returns waitTextSeen; hold keeps the page open that many seconds (max 30) after the clicks so a send can finish. A clicks entry can also be a step: 'wait:TEXT' (page text appears), 'until:JS' (expression turns true, e.g. an upload done), 'js:JS' (run once; values returned in results); waits last up to 5 min. files are absolute paths of photos/videos the page gets when it opens a file chooser (e.g. after clicking X's Add media). Instagram pages are read only: steps, clicks and pressing scripts are refused there for every site value. Fansly is skipped while the VPN is off. Several calls can run at once (up to 3 pages; calls on the same account take turns). The person can pause an account: the call then waits. If the answer has interrupted true, they left userNote: follow it before doing anything else there, and check stepsDone and clicked so nothing is done twice.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "site": {"type": "string"},
+                "account": {"type": "string"},
+                "url": {"type": "string"},
+                "steps": {"type": "array", "items": {"type": "string"}},
+                "script": {"type": "string"},
+                "seconds": {"type": "integer"},
+                "shot": {"type": "boolean"},
+                "clicks": {"type": "array", "items": {"type": "string"}},
+                "files": {"type": "array", "items": {"type": "string"}},
+                "waitText": {"type": "string"},
+                "hold": {"type": "integer"},
+                "wait": {"type": "integer"},
+            },
+            "required": ["site", "url"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "frequency_handoff",
+        "description": "Ask the person to do something by hand on a live page. For profile3 and profile4 the page you were on becomes a real tab of that profile (the same page, not a copy) with your message above it; for other sites a small Frequency window shows the page. Either way they can click and type, and there is a note field and a Done button. message is shown in full (up to 1000 characters): write exact numbered steps. A macOS notification is posted and their keyboard focus is not taken. This call waits until Done (default 600 s, max 1800) and returns ok, the final url, the page text and userNote. site is usually profile3 or profile4; both open the page as a real tab of that profile.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "site": {"type": "string"},
+                "url": {"type": "string"},
+                "message": {"type": "string"},
+                "account": {"type": "string"},
+                "wait": {"type": "integer"},
+                "shot": {"type": "boolean"},
+            },
+            "required": ["site", "url", "message"],
+            "additionalProperties": False,
+        },
+    },
+]
+
+
+OUT = threading.Lock()
+
+
+def send(msg):
+    with OUT:
+        sys.stdout.write(json.dumps(msg) + "\n")
+        sys.stdout.flush()
+
+
+def ask(args):
+    done = subprocess.run([AGENT, *args], capture_output=True, text=True)
+    raw = (done.stdout or done.stderr or "").strip()
+    try:
+        body = json.loads(raw) if raw else {"ok": False, "error": "Frequency didn't answer."}
+    except json.JSONDecodeError:
+        body = {"ok": False, "error": raw or "Frequency didn't answer."}
+    text = json.dumps(body, indent=2)
+    return {"content": [{"type": "text", "text": text}], "isError": not body.get("ok", False)}
+
+
+def call(name, args):
+    if name == "frequency_accounts":
+        return ask(["accounts"])
+    if name == "frequency_read":
+        cmd = ["read", "--site", str(args.get("site", "")), "--url", str(args.get("url", ""))]
+        if args.get("account"):
+            cmd += ["--account", str(args["account"])]
+        for step in args.get("steps") or []:
+            cmd += ["--step", str(step)]
+        if args.get("script"):
+            cmd += ["--script", str(args["script"])]
+        if args.get("shot"):
+            cmd += ["--shot"]
+        for f in args.get("files") or []:
+            cmd += ["--file", str(f)]
+        for c in args.get("clicks") or []:
+            cmd += ["--click", str(c)]
+        if args.get("waitText"):
+            cmd += ["--wait-text", str(args["waitText"])]
+        if args.get("hold"):
+            cmd += ["--hold", str(args["hold"])]
+        if args.get("seconds"):
+            cmd += ["--seconds", str(args["seconds"])]
+        if args.get("wait"):
+            cmd += ["--wait", str(args["wait"])]
+        return ask(cmd)
+    if name == "frequency_handoff":
+        cmd = ["handoff", "--site", str(args.get("site", "")), "--url", str(args.get("url", "")),
+               "--message", str(args.get("message", ""))]
+        if args.get("account"):
+            cmd += ["--account", str(args["account"])]
+        if args.get("shot"):
+            cmd += ["--shot"]
+        if args.get("wait"):
+            cmd += ["--wait", str(args["wait"])]
+        return ask(cmd)
+    return {"content": [{"type": "text", "text": "Unknown tool."}], "isError": True}
+
+
+def answer(mid, name, args):
+    try:
+        result = call(name, args)
+    except Exception as e:
+        result = {"content": [{"type": "text", "text": f"Frequency couldn't be asked: {e}"}], "isError": True}
+    send({"jsonrpc": "2.0", "id": mid, "result": result})
+
+
+def main():
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        mid = msg.get("id")
+        method = msg.get("method")
+        if method == "initialize" and mid is not None:
+            version = (msg.get("params") or {}).get("protocolVersion") or "2024-11-05"
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "protocolVersion": version,
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "frequency", "version": "1"},
+            }})
+        elif method == "tools/list" and mid is not None:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}})
+        elif method == "tools/call" and mid is not None:
+            params = msg.get("params") or {}
+            # Each call waits on its own thread, so one long task doesn't hold up the next.
+            threading.Thread(target=answer, args=(mid, params.get("name"), params.get("arguments") or {})).start()
+        elif mid is not None:
+            send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "Method not found"}})
+
+
+if __name__ == "__main__":
+    main()
