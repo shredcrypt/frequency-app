@@ -14,10 +14,12 @@ import Foundation
 final class AppUpdate {
     static let shared = AppUpdate()
 
-    enum Phase: Equatable { case idle, checking }
+    enum Phase: Equatable { case idle, checking, updatingFromGitHub }
 
     /// A newer copy is parked and can be installed.
     private(set) var ready: StagedUpdate?
+    /// Newer commits exist on GitHub `origin/main` that haven't been pulled locally yet.
+    private(set) var remoteUpdate: UpdateLogic.RemoteUpdate?
     private(set) var phase: Phase = .idle
     /// What the last update came to, shown once after the restart.
     private(set) var outcome: UpdateLogic.Outcome?
@@ -25,6 +27,8 @@ final class AppUpdate {
     private(set) var problem: String?
     /// "Later" hides the card for this copy until a newer one is parked.
     private(set) var laterBuild: String?
+    /// "Later" hides the GitHub update card until an even newer commit is pushed.
+    private(set) var laterRemoteSHA: String?
     /// Seconds remaining before a live update auto-applies (nil when not counting down).
     private(set) var autoApplyCountdown: Int?
     /// The update check after a restart has run (the test app's check waits for it).
@@ -40,6 +44,13 @@ final class AppUpdate {
     @ObservationIgnored private var poweringOff = false
     @ObservationIgnored private var autoApplyTask: Task<Void, Never>?
     @ObservationIgnored private var lastAppliedCoreSHA: String?
+    @ObservationIgnored private var lastGitHubCheck: Date?
+    @ObservationIgnored private var checkingGitHub = false
+    @ObservationIgnored private var gitHubCheckFailed = false
+    /// The build after a GitHub update failed: the card offers Try Again.
+    private(set) var canRetryBuild = false
+    @ObservationIgnored private var autoRestartAfterQuietBuild = false
+    private static let githubCheckInterval: TimeInterval = 15 * 60
 
     let dir: URL = AppHome.supportURL(bundleID: AppHome.bundleID).appendingPathComponent("Update.noindex", isDirectory: true)
     private var stagedApp: URL { dir.appendingPathComponent(Bundle.main.bundleURL.lastPathComponent, isDirectory: true) }
@@ -56,7 +67,9 @@ final class AppUpdate {
     static var runningVersion: String { Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "" }
 
     var showsCard: Bool {
-        outcome != nil || problem != nil || (ready != nil && ready?.build != laterBuild)
+        outcome != nil || problem != nil || phase == .updatingFromGitHub
+            || (ready != nil && ready?.build != laterBuild)
+            || (remoteUpdate != nil && remoteUpdate?.remoteSHA != laterRemoteSHA)
     }
 
     func start() {
@@ -84,6 +97,7 @@ final class AppUpdate {
     func refresh() {
         checkLiveCoreUpdate()
         buildQuietlyIfAsked()
+        checkGitHubIfDue()
         let staged = (try? Data(contentsOf: readyFile)).flatMap { try? JSONDecoder().decode(StagedUpdate.self, from: $0) }
         let offer = UpdateLogic.offer(staged, runningBuild: Self.runningBuild, bundleID: AppHome.bundleID)
         if let offer, FileManager.default.fileExists(atPath: stagedApp.path) {
@@ -159,15 +173,298 @@ final class AppUpdate {
     }
 
     private func locateRepo() -> URL? {
+        let home = NSHomeDirectory()
         let candidates = [
             ready?.repo,
-            UserDefaults.standard.string(forKey: "appUpdate.repoPath"),
             Bundle.main.object(forInfoDictionaryKey: "FQRepoPath") as? String, // the folder it was built from
+            UserDefaults.standard.string(forKey: "appUpdate.repoPath"),
+            home + "/Claude/Frequency",
+            home + "/Frequency",
+            home + "/Developer/Frequency",
+            home + "/Code/Frequency",
+            home + "/Projects/Frequency",
+            home + "/Desktop/Frequency",
         ].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         let fm = FileManager.default
         return candidates
             .first(where: { fm.fileExists(atPath: $0 + "/scripts/install.sh") })
             .map { URL(fileURLWithPath: $0, isDirectory: true) }
+    }
+
+    /// Non-blocking, throttled check against GitHub `origin/main` so pushing a commit automatically
+    /// surfaces the Update & Restart button on any teammate's Mac cloned from the repo.
+    func checkGitHubIfDue(force: Bool = false) {
+        guard !AppHome.isTestApp(AppHome.bundleID) else { return }
+        guard ready == nil, phase == .idle, quietBuild == nil, !checkingGitHub else { return }
+        guard let repo = locateRepo(),
+              FileManager.default.fileExists(atPath: repo.appendingPathComponent(".git").path) else { return }
+        if !force, let last = lastGitHubCheck, Date().timeIntervalSince(last) < Self.githubCheckInterval { return }
+        checkingGitHub = true
+        lastGitHubCheck = Date()
+        Task {
+            let result = await Task.detached(priority: .utility) { Self.probeGitHubUpdate(in: repo) }.value
+            checkingGitHub = false
+            let signInText = AppLanguageManager.shared.tr("Frequency can't check for updates: GitHub didn't accept this Mac's saved sign-in. Sign in to GitHub again on this Mac, for example with GitHub Desktop.")
+            if case .signInRefused = result {
+                // Told once each time Frequency is open: it doesn't fix itself, unlike being offline.
+                if !signInRefusedShown {
+                    signInRefusedShown = true
+                    problem = signInText
+                    AppLog.write("update: GitHub didn't accept the saved sign-in, so updates can't be checked")
+                }
+            } else if case .failed(let why) = result {
+                if !gitHubCheckFailed { AppLog.write("update: couldn't check GitHub for a newer version: \(why)") } // once, not every try
+                gitHubCheckFailed = true
+            } else {
+                gitHubCheckFailed = false
+                signInRefusedShown = false
+                if problem == signInText { problem = nil }
+            }
+            switch result {
+            case .update(let found):
+                if remoteUpdate != found {
+                    remoteUpdate = found
+                    AppLog.write("update: GitHub origin/main has a newer commit (\(found.shortRemoteSHA))")
+                }
+            case .upToDate:
+                remoteUpdate = nil
+            case .signInRefused:
+                break // looked at again after the usual wait
+            case .failed:
+                // Transient offline/timeout error: preserve any existing update banner and retry sooner (2 min).
+                lastGitHubCheck = Date().addingTimeInterval(-(Self.githubCheckInterval - 120))
+            }
+        }
+    }
+
+    private var signInRefusedShown = false
+
+    /// Pulls `origin/main` fast-forward only, builds quietly via `scripts/install.sh`, and restarts.
+    func updateFromGitHub() {
+        guard phase == .idle, quietBuild == nil, let remote = remoteUpdate, let repo = locateRepo() else { return }
+        phase = .updatingFromGitHub
+        problem = nil
+        outcome = nil
+        AppLog.write("update: pulling GitHub update \(remote.shortRemoteSHA) from \(repo.path)")
+        Task {
+            let pullError = await Task.detached(priority: .userInitiated) { Self.pullMainFastForward(in: repo) }.value
+            if let pullError {
+                phase = .idle
+                let msg = pullError.localizedMessage
+                problem = msg
+                AppLog.write("update: GitHub pull failed: \(pullError.logDetail)")
+                return
+            }
+            remoteUpdate = nil
+            laterRemoteSHA = nil
+            let note = repo.appendingPathComponent(".frequency-rebuild-needed")
+            do {
+                try Self.gitHubNote.write(to: note, options: .atomic)
+            } catch {
+                phase = .idle
+                problem = String(format: AppLanguageManager.shared.tr("Pulled the update, but couldn't start the build: %@"), error.localizedDescription)
+                AppLog.write("update: couldn't write rebuild note: \(error.localizedDescription)")
+                return
+            }
+            buildPulledUpdate()
+        }
+    }
+
+    /// What the note says when it is a GitHub update, so a failed build still says so after Frequency is reopened.
+    private static let gitHubNote = Data("github-update\n".utf8)
+    private var buildingGitHubUpdate = false
+
+    private func buildPulledUpdate() {
+        autoRestartAfterQuietBuild = true
+        buildQuietlyIfAsked()
+        if quietBuild == nil {
+            autoRestartAfterQuietBuild = false
+            phase = .idle
+            if problem == nil {
+                problem = AppLanguageManager.shared.tr("Pulled the update, but the build didn't start. Try restarting Frequency.")
+            }
+        }
+    }
+
+    /// Try Again on the card, after the build of a GitHub update failed. The code is already here, so it only builds.
+    func retryBuild() {
+        guard canRetryBuild, phase == .idle, quietBuild == nil, let repo = locateRepo() else { return }
+        canRetryBuild = false
+        problem = nil
+        do {
+            try Self.gitHubNote.write(to: repo.appendingPathComponent(".frequency-rebuild-needed"), options: .atomic)
+        } catch {
+            problem = String(format: AppLanguageManager.shared.tr("Pulled the update, but couldn't start the build: %@"), error.localizedDescription)
+            AppLog.write("update: couldn't write rebuild note: \(error.localizedDescription)")
+            return
+        }
+        phase = .updatingFromGitHub
+        builtNote = nil
+        AppLog.write("update: Try Again pressed after a failed build")
+        buildPulledUpdate()
+    }
+
+    private final class PipeBuffer: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage = Data()
+
+        func set(_ data: Data) {
+            lock.lock()
+            storage = data
+            lock.unlock()
+        }
+
+        func get() -> Data {
+            lock.lock()
+            defer { lock.unlock() }
+            return storage
+        }
+    }
+
+    nonisolated private static func runGit(_ args: [String], in repo: URL, timeout: TimeInterval) -> (status: Int32, stdout: String, stderr: String)? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        p.arguments = args
+        p.currentDirectoryURL = repo
+        var env = ProcessInfo.processInfo.environment
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        p.environment = env
+        let out = Pipe()
+        let err = Pipe()
+        p.standardOutput = out
+        p.standardError = err
+        let exitSem = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in exitSem.signal() }
+        do { try p.run() } catch { return nil }
+        // Drain stdout and stderr concurrently so large outputs can never deadlock the 64 KB pipe buffer.
+        let group = DispatchGroup()
+        let outBuf = PipeBuffer()
+        let errBuf = PipeBuffer()
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            outBuf.set(out.fileHandleForReading.readDataToEndOfFile())
+            group.leave()
+        }
+        group.enter()
+        DispatchQueue.global(qos: .utility).async {
+            errBuf.set(err.fileHandleForReading.readDataToEndOfFile())
+            group.leave()
+        }
+        if exitSem.wait(timeout: .now() + timeout) == .timedOut {
+            p.terminate()
+            if exitSem.wait(timeout: .now() + 0.3) == .timedOut {
+                let pid = p.processIdentifier
+                if pid > 0 {
+                    kill(pid, SIGKILL)
+                    _ = exitSem.wait(timeout: .now() + 0.5)
+                }
+            }
+            _ = group.wait(timeout: .now() + 1.0)
+            return nil
+        }
+        _ = group.wait(timeout: .now() + 2.0)
+        let stdout = String(data: outBuf.get(), encoding: .utf8) ?? ""
+        let stderr = String(data: errBuf.get(), encoding: .utf8) ?? ""
+        return (p.terminationStatus, stdout, stderr)
+    }
+
+    private enum GitHubProbeResult: Sendable {
+        case update(UpdateLogic.RemoteUpdate)
+        case upToDate
+        case failed(String)
+        case signInRefused
+    }
+
+    private enum GitPullError: Sendable {
+        case statusCheckFailed
+        case notOnMain(String)
+        case dirtyWorkingTree
+        case timedOut
+        case pullFailed(String)
+
+        var logDetail: String {
+            switch self {
+            case .statusCheckFailed: return "git status failed"
+            case .notOnMain(let b): return "active branch is \(b), not main"
+            case .dirtyWorkingTree: return "dirty working tree"
+            case .timedOut: return "git pull timed out"
+            case .pullFailed(let d): return d
+            }
+        }
+
+        @MainActor var localizedMessage: String {
+            let lang = AppLanguageManager.shared
+            switch self {
+            case .statusCheckFailed:
+                return lang.tr("Couldn't check your local Frequency folder. Nothing was changed.")
+            case .notOnMain(let branch):
+                return String(format: lang.tr("Frequency is currently on branch “%@”, not main. Switch back to main before auto-updating."), branch)
+            case .dirtyWorkingTree:
+                return lang.tr("You have local code edits in Frequency, so auto-update stopped to keep them safe. Pull manually when ready.")
+            case .timedOut:
+                return lang.tr("GitHub took too long to respond. Try again when your connection is steady.")
+            case .pullFailed(let detail):
+                return String(format: lang.tr("Couldn't pull the update from GitHub (%@). Nothing was changed."), detail)
+            }
+        }
+    }
+
+    nonisolated private static func probeGitHubUpdate(in repo: URL) -> GitHubProbeResult {
+        guard let branchRes = runGit(["rev-parse", "--abbrev-ref", "HEAD"], in: repo, timeout: 4), branchRes.status == 0 else { return .failed("the branch couldn't be read") }
+        let activeBranch = branchRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Only advertise main-branch GitHub updates when the local repo is actually checked out on main.
+        guard activeBranch == "main" else { return .upToDate }
+        guard let localRes = runGit(["rev-parse", "HEAD"], in: repo, timeout: 4), localRes.status == 0 else { return .failed("the local version couldn't be read") }
+        let localSHA = localRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let lsRes = runGit(["ls-remote", "origin", "refs/heads/main"], in: repo, timeout: 8) else { return .failed("no answer in 8 seconds") }
+        guard lsRes.status == 0, let remoteSHA = UpdateLogic.parseLsRemoteSHA(lsRes.stdout, branch: "main") else {
+            // Only the kind of problem: git's own words can hold the address of the repo.
+            let words = lsRes.stderr.lowercased()
+            let signIn = ["authentication failed", "could not read username", "permission denied"].contains(where: words.contains)
+                || (words.contains("repository") && words.contains("not found"))
+            return signIn ? .signInRefused : .failed("git ended with status \(lsRes.status)")
+        }
+        let alreadyInHistory: Bool
+        if localSHA == remoteSHA {
+            alreadyInHistory = true
+        } else {
+            // If merge-base times out or hits an unexpected git error, bail out rather than risking a false update banner.
+            // Exit 0 = already in HEAD; exit 1 = not ancestor; exit 128 = remote commit not fetched locally yet.
+            guard let anc = runGit(["merge-base", "--is-ancestor", remoteSHA, "HEAD"], in: repo, timeout: 4),
+                  anc.status == 0 || anc.status == 1 || anc.status == 128 else { return .failed("the two versions couldn't be compared") }
+            alreadyInHistory = (anc.status == 0)
+        }
+        if let update = UpdateLogic.remoteUpdate(localSHA: localSHA, remoteSHA: remoteSHA, branch: "main",
+                                                 remoteAlreadyInLocalHistory: alreadyInHistory) {
+            return .update(update)
+        }
+        return .upToDate
+    }
+
+    nonisolated private static func pullMainFastForward(in repo: URL) -> GitPullError? {
+        guard let branchRes = runGit(["rev-parse", "--abbrev-ref", "HEAD"], in: repo, timeout: 4),
+              branchRes.status == 0 else {
+            return .statusCheckFailed
+        }
+        let activeBranch = branchRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard activeBranch == "main" else {
+            return .notOnMain(activeBranch)
+        }
+        guard let statusRes = runGit(["status", "--porcelain", "--untracked-files=no"], in: repo, timeout: 5),
+              statusRes.status == 0 else {
+            return .statusCheckFailed
+        }
+        if !statusRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .dirtyWorkingTree
+        }
+        guard let pullRes = runGit(["pull", "--ff-only", "origin", "main"], in: repo, timeout: 25) else {
+            return .timedOut
+        }
+        guard pullRes.status == 0 else {
+            let detail = pullRes.stderr.split(separator: "\n").first.map(String.init) ?? "status \(pullRes.status)"
+            return .pullFailed(detail)
+        }
+        return nil
     }
 
     /// An AI tool that can't build leaves `<repo>/.frequency-rebuild-needed`. Frequency then builds the new
@@ -180,6 +477,7 @@ final class AppUpdate {
         guard let written = (try? FileManager.default.attributesOfItem(atPath: note.path)[.modificationDate]) as? Date,
               written != builtNote else { return }
         builtNote = written
+        buildingGitHubUpdate = (try? Data(contentsOf: note)) == Self.gitHubNote
 
         let log = dir.appendingPathComponent("build.log")
         FileManager.default.createFile(atPath: log.path, contents: nil)
@@ -206,22 +504,37 @@ final class AppUpdate {
             quietBuild = p
             AppLog.write("update: building the new version out of sight from \(repo.path)")
         } catch {
-            problem = "The new version couldn't be built: \(error.localizedDescription) You're still on the version that works."
+            problem = String(format: AppLanguageManager.shared.tr("The new version couldn't be built: %@ You're still on the version that works."), error.localizedDescription)
             AppLog.write("update: quiet build couldn't start: \(error.localizedDescription)")
         }
     }
 
     private func quietBuildEnded(status: Int32, log: URL) {
         quietBuild = nil
+        let shouldAutoRestart = autoRestartAfterQuietBuild
+        autoRestartAfterQuietBuild = false
+        if phase == .updatingFromGitHub { phase = .idle }
         if status == 0 {
             AppLog.write("update: quiet build finished")
         } else {
             let lines = ((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
             let why = lines.first { $0.contains("error:") } ?? lines.last { !$0.trimmingCharacters(in: .whitespaces).isEmpty } ?? "status \(status)"
-            problem = "The new version couldn't be built, so you're still on the version that works. Ask the AI that made the change to fix this: \(why)"
+            canRetryBuild = buildingGitHubUpdate
+            problem = String(format: AppLanguageManager.shared.tr(buildingGitHubUpdate
+                ? "The update was downloaded but couldn't be built, so you're still on the version that works. Try again. If it fails again, send this to the person who gave you Frequency: %@"
+                : "The new version couldn't be built, so you're still on the version that works. Ask the AI that made the change to fix this: %@"), why)
             AppLog.write("update: quiet build failed status=\(status) \(why)")
         }
         refresh() // the parked copy, or a newer note written while this build ran
+        if status == 0 && shouldAutoRestart && phase == .idle {
+            if ready != nil {
+                cancelAutoApply()
+                restart()
+            } else {
+                problem = AppLanguageManager.shared.tr("Pulled the latest code, but no newer build was staged to install. Try restarting Frequency.")
+                AppLog.write("update: quiet build exited 0 after GitHub pull but no newer staged copy was found")
+            }
+        }
     }
 
     /// The folder changes when install.sh parks a copy (and the repo folder changes when `.frequency-rebuild-needed` is written): zero timers, zero idle cost.
@@ -253,15 +566,22 @@ final class AppUpdate {
     }
 
     func later() {
-        guard let ready else { return }
-        cancelAutoApply()
-        laterBuild = ready.build
-        AppLog.write("update: Later pressed for build=\(ready.build)")
+        if let ready {
+            cancelAutoApply()
+            laterBuild = ready.build
+            AppLog.write("update: Later pressed for build=\(ready.build)")
+            return
+        }
+        if let remote = remoteUpdate {
+            laterRemoteSHA = remote.remoteSHA
+            AppLog.write("update: Later pressed for GitHub commit \(remote.shortRemoteSHA)")
+        }
     }
 
     func dismissOutcome() {
         outcome = nil
         problem = nil
+        canRetryBuild = false
     }
 
     // MARK: - The restart button
@@ -302,7 +622,7 @@ final class AppUpdate {
         } catch {
             phase = .idle
             try? FileManager.default.removeItem(at: sessionFile)
-            problem = "Frequency couldn't restart: \(error.localizedDescription) Nothing was changed."
+            problem = String(format: AppLanguageManager.shared.tr("Frequency couldn't restart: %@ Nothing was changed."), error.localizedDescription)
             AppLog.write("update: couldn't start the restart step: \(error.localizedDescription)")
             return
         }
@@ -317,22 +637,22 @@ final class AppUpdate {
             restarting = false
             phase = .idle
             try? FileManager.default.removeItem(at: sessionFile)
-            problem = "Frequency didn't close, so it wasn't restarted. Press the restart button again, or quit Frequency yourself."
+            problem = AppLanguageManager.shared.tr("Frequency didn't close, so it wasn't restarted. Press the restart button again, or quit Frequency yourself.")
             AppLog.write("update: still open 35 s after asking to close for a restart")
         }
     }
 
     /// Waits for Frequency (and its helpers) to close, then opens it again. Changes nothing on disk.
     private static let reopenScript = #"""
-    log() { print -r -- "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> $FQ_LOG }
+    log() { print -r -- "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "$FQ_LOG" }
     inside() { ps -axo comm= | awk -v p="$FQ_DEST/Contents/" 'index($0, p) == 1 { n++ } END { exit !n }' }
-    for i in {1..300}; do kill -0 $FQ_PID 2>/dev/null || break; sleep 0.1; done
-    if kill -0 $FQ_PID 2>/dev/null; then log "restart: Frequency didn't close in 30 s, nothing done"; exit 0; fi
+    for i in {1..300}; do kill -0 "$FQ_PID" 2>/dev/null || break; sleep 0.1; done
+    if kill -0 "$FQ_PID" 2>/dev/null; then log "restart: Frequency didn't close in 30 s, nothing done"; exit 0; fi
     for i in {1..50}; do inside || break; sleep 0.1; done
     log "restart: reopening $FQ_DEST"
     for i in 1 2 3; do
-      if [[ -n $FQ_RELAUNCH_ARGS ]]; then /usr/bin/open ${=FQ_OPEN_ARGS} "$FQ_DEST" --args ${=FQ_RELAUNCH_ARGS} >> $FQ_LOG 2>&1 && exit 0
-      else /usr/bin/open ${=FQ_OPEN_ARGS} "$FQ_DEST" >> $FQ_LOG 2>&1 && exit 0; fi
+      if [[ -n $FQ_RELAUNCH_ARGS ]]; then /usr/bin/open ${=FQ_OPEN_ARGS} "$FQ_DEST" --args ${=FQ_RELAUNCH_ARGS} >> "$FQ_LOG" 2>&1 && exit 0
+      else /usr/bin/open ${=FQ_OPEN_ARGS} "$FQ_DEST" >> "$FQ_LOG" 2>&1 && exit 0; fi
       log "restart: open failed (try $i)"; sleep 1
     done
     """#
@@ -351,7 +671,7 @@ final class AppUpdate {
             let failure = await Task.detached { Self.verifyParked(app, staged) }.value
             if let failure {
                 phase = .idle
-                problem = "The new version can't be installed: \(failure) Nothing was changed. Run the install again to park a fresh copy."
+                problem = String(format: AppLanguageManager.shared.tr("The new version can't be installed: %@ Nothing was changed. Run the install again to park a fresh copy."), failure)
                 AppLog.write("update: parked copy refused: \(failure)")
                 return
             }
@@ -359,7 +679,7 @@ final class AppUpdate {
                 try launchSwap(staged, relaunch: true, relaunchArgs: relaunchArgs)
             } catch {
                 phase = .idle
-                problem = "The update couldn't start: \(error.localizedDescription) Nothing was changed."
+                problem = String(format: AppLanguageManager.shared.tr("The update couldn't start: %@ Nothing was changed."), error.localizedDescription)
                 AppLog.write("update: couldn't start the update step: \(error.localizedDescription)")
                 return
             }
@@ -373,7 +693,7 @@ final class AppUpdate {
             restarting = false
             phase = .idle
             try? FileManager.default.removeItem(at: pendingFile)
-            problem = "The update didn't go in: \(result?.reason ?? "Frequency didn't close.") Press Restart to Update again, or quit Frequency yourself."
+            problem = String(format: AppLanguageManager.shared.tr("The update didn't go in: %@ Press Restart to Update again, or quit Frequency yourself."), result?.reason ?? AppLanguageManager.shared.tr("Frequency didn't close."))
             AppLog.write("update: still open 70 s after asking to close; \(result?.reason ?? "no result")")
         }
     }

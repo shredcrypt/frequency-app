@@ -7,10 +7,18 @@ final class BrowserFavorites {
     static let shared = BrowserFavorites()
 
     private(set) var items: [Favorite] = []
+    /// Grouped bookmarks cached on mutation so SwiftUI renders don't re-sort on every body pass.
+    private(set) var sections: [BookmarkGroups.Section] = []
     /// One plain-words line for the pane (import result, or why saving failed).
     var message: String?
+    /// Set when the saved file is there but couldn't be opened: nothing is saved over it.
+    private(set) var cannotSave: String?
     /// Every saved address, with the profiles it is saved in (nil: saved before profiles were kept).
     @ObservationIgnored private var saved: [String: [String?]] = [:]
+    @ObservationIgnored private let ioQueue = DispatchQueue(label: "frequency.bookmarks.io", qos: .utility)
+    @ObservationIgnored private var quitObserver: NSObjectProtocol?
+    @ObservationIgnored private static let encoder = JSONEncoder()
+    @ObservationIgnored private static let decoder = JSONDecoder()
 
     private static let folder: URL = {
         let dir = AppHome.supportURL(bundleID: AppHome.bundleID)
@@ -21,19 +29,29 @@ final class BrowserFavorites {
     /// The list from before groups existed. Read once, then kept under another name.
     private static let oldFile = folder.appendingPathComponent("browser-favorites.json")
 
-    var sections: [BookmarkGroups.Section] { BookmarkGroups.sections(items) }
-
-    private init() { load() }
+    private init() {
+        load()
+        quitObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.flushPendingWrites() }
+        }
+    }
 
     func list() -> [Favorite] { items }
 
-    /// Saved in this profile? Without a profile: saved in any.
+    /// Saved in this profile? The whole address counts, the part after # too, as when importing. Without a profile: saved in any.
     func has(url: String, profile: String? = nil) -> Bool {
-        saved[Self.canonical(url)]?.contains { BookmarkProfiles.matches(saved: $0, current: profile) } ?? false
+        saved[ChromeBookmarkParser.importKey(url)]?.contains { BookmarkProfiles.matches(saved: $0, current: profile) } ?? false
     }
 
     private func reindex() {
-        saved = Dictionary(grouping: items) { Self.canonical($0.url) }.mapValues { $0.map(\.profile) }
+        saved = Dictionary(grouping: items) { ChromeBookmarkParser.importKey($0.url) }.mapValues { $0.map(\.profile) }
+        sections = BookmarkGroups.sections(items)
+    }
+
+    private func flushPendingWrites() {
+        ioQueue.sync {}
     }
 
     /// `profile`: the one the page is open in, so the bookmark opens signed in the same way.
@@ -54,15 +72,18 @@ final class BrowserFavorites {
     /// Returns how many were new.
     @discardableResult
     func add(_ imported: [Favorite]) -> Int {
+        var known = Set(items.map { ChromeBookmarkParser.importKey($0.url) })
         var added = 0
         for favorite in imported {
-            let key = Self.canonical(favorite.url)
-            guard !key.isEmpty, saved[key] == nil else { continue }
-            saved[key] = [favorite.profile]
-            items.append(favorite)
+            let key = ChromeBookmarkParser.importKey(favorite.url)
+            guard !key.isEmpty, known.insert(key).inserted else { continue }
+            var new = favorite
+            new.group = favorite.group.flatMap { BookmarkGroups.saved($0, in: items) }
+            items.append(new)
             added += 1
         }
         if added > 0 {
+            reindex()
             save()
             AppLog.write("browser: imported \(added) favourite(s)")
         }
@@ -72,8 +93,8 @@ final class BrowserFavorites {
     /// Removes the page's bookmark of this profile. The same page saved in another profile stays.
     func remove(url: String, profile: String? = nil) {
         guard has(url: url, profile: profile) else { return }
-        let key = Self.canonical(url)
-        drop { Self.canonical($0.url) == key && BookmarkProfiles.matches(saved: $0.profile, current: profile) }
+        let key = ChromeBookmarkParser.importKey(url)
+        drop { ChromeBookmarkParser.importKey($0.url) == key && BookmarkProfiles.matches(saved: $0.profile, current: profile) }
     }
 
     func remove(_ favorite: Favorite) { drop { $0.id == favorite.id } }
@@ -90,13 +111,13 @@ final class BrowserFavorites {
     /// Changes which profile a bookmark opens in.
     func setProfile(_ favorite: Favorite, _ profile: String) {
         guard favorite.profile != profile, let i = items.firstIndex(where: { $0.id == favorite.id }) else { return }
-        let key = Self.canonical(favorite.url)
+        let key = ChromeBookmarkParser.importKey(favorite.url)
         var changed = items
         changed[i].profile = profile
         let id = changed[i].id
         // The same page may already be saved there: one is enough.
         changed = changed.enumerated().filter { at, item in
-            at == i || (item.id != id && !(item.profile == profile && Self.canonical(item.url) == key))
+            at == i || (item.id != id && !(item.profile == profile && ChromeBookmarkParser.importKey(item.url) == key))
         }.map(\.element)
         arrange(changed)
         AppLog.write("browser: a favourite now opens in profile=\(profile)")
@@ -131,16 +152,26 @@ final class BrowserFavorites {
     // MARK: storage
 
     private func load() {
+        let read = SavedList.read([Favorite].self, from: Self.file)
+        items = read.list ?? []
+        reindex()
+        switch read.problem {
+        case nil: break
+        case .keptAs(let name):
+            message = String(format: AppLanguageManager.shared.tr("Your saved bookmarks file was damaged. It is kept as “%@” and a new list was started."), name)
+            AppLog.write("browser: the bookmarks file was damaged and is kept as \(name)")
+        case .untouched(let why):
+            cannotSave = String(format: AppLanguageManager.shared.tr("Your saved bookmarks couldn't be opened, so nothing is saved over them. Restart Frequency to try again. (%@)"), why)
+            message = cannotSave
+            AppLog.write("browser: bookmarks couldn't be opened, saving is off until a restart: \(why)")
+            return
+        }
         do {
-            if let data = try? Data(contentsOf: Self.file) {
-                items = try JSONDecoder().decode([Favorite].self, from: data)
-            }
-            reindex()
             if let data = try? Data(contentsOf: Self.oldFile) {
-                try bringOver(JSONDecoder().decode([Favorite].self, from: data))
+                try bringOver(Self.decoder.decode([Favorite].self, from: data))
             }
         } catch {
-            let plain = "Saved favourites couldn't be read: \(error.localizedDescription)"
+            let plain = String(format: AppLanguageManager.shared.tr("Saved favourites couldn't be read: %@"), error.localizedDescription)
             message = plain
             AppLog.write("browser: \(plain)")
         }
@@ -149,12 +180,13 @@ final class BrowserFavorites {
     /// Adds whatever the old list has that the new one doesn't, then sets the old file aside.
     private func bringOver(_ old: [Favorite]) throws {
         var added: [Favorite] = []
-        for item in old where saved[Self.canonical(item.url)] == nil {
-            saved[Self.canonical(item.url)] = [item.profile]
+        for item in old where saved[ChromeBookmarkParser.importKey(item.url)] == nil {
+            saved[ChromeBookmarkParser.importKey(item.url)] = [item.profile]
             added.append(item)
         }
         items += added
-        guard save() else { return }
+        sections = BookmarkGroups.sections(items)
+        guard save(sync: true) else { return }
         let aside = Self.folder.appendingPathComponent("browser-favorites.old.json")
         try? FileManager.default.removeItem(at: aside)
         try FileManager.default.moveItem(at: Self.oldFile, to: aside)
@@ -162,21 +194,53 @@ final class BrowserFavorites {
     }
 
     @discardableResult
-    private func save() -> Bool {
+    private func save(sync: Bool = false) -> Bool {
+        if let cannotSave {
+            message = cannotSave
+            return false
+        }
+        let data: Data
         do {
-            let data = try JSONEncoder().encode(items)
-            try data.write(to: Self.file, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: Self.file.path)
-            message = nil
-            return true
+            data = try Self.encoder.encode(items)
         } catch {
-            let plain = "Favourites couldn't be saved: \(error.localizedDescription)"
+            let plain = String(format: AppLanguageManager.shared.tr("Favourites couldn't be saved: %@"), error.localizedDescription)
             message = plain
             AppLog.write("browser: \(plain)")
             return false
         }
+        message = nil
+        let target = Self.file
+        let writeBlock: () -> Error? = {
+            do {
+                try data.write(to: target, options: .atomic)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+                return nil
+            } catch {
+                return error
+            }
+        }
+        if sync {
+            if let error = ioQueue.sync(execute: writeBlock) {
+                let plain = String(format: AppLanguageManager.shared.tr("Favourites couldn't be saved: %@"), error.localizedDescription)
+                message = plain
+                AppLog.write("browser: \(plain)")
+                return false
+            }
+            return true
+        }
+        ioQueue.async { [weak self] in
+            if let error = writeBlock() {
+                Task { @MainActor [weak self] in
+                    let plain = String(format: AppLanguageManager.shared.tr("Favourites couldn't be saved: %@"), error.localizedDescription)
+                    self?.message = plain
+                    AppLog.write("browser: \(plain)")
+                }
+            }
+        }
+        return true
     }
 
+    /// One key per page for the history. Bookmarks use `ChromeBookmarkParser.importKey`, which keeps the part after #.
     static func canonical(_ url: String) -> String {
         let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
         if let fast = fastCanonical(trimmed) { return fast }
@@ -276,10 +340,11 @@ struct BrowserFavoritesMenu: View {
     }
 
     var body: some View {
+        let lang = AppLanguageManager.shared
         Menu {
             if !favorites.items.isEmpty {
                 BookmarkMenuItems(onPick: onPick)
-                Menu("Remove") {
+                Menu(lang.tr("Remove")) {
                     ForEach(favorites.items) { favorite in
                         Button(favorite.menuTitle) { favorites.remove(favorite) }
                     }
@@ -287,12 +352,15 @@ struct BrowserFavoritesMenu: View {
             }
             Section {
                 if isBookmarked {
-                    Button("Remove Bookmark") { favorites.remove(url: address, profile: profile) }
+                    Button(lang.tr("Remove Bookmark")) { favorites.remove(url: address, profile: profile) }
                 } else {
-                    Button("Bookmark This Page") { favorites.add(title: title, url: address, profile: profile) }
+                    Button(lang.tr("Bookmark This Page")) { favorites.add(title: title, url: address, profile: profile) }
                         .disabled(address.isEmpty)
                 }
-                Button("Import Safari Bookmarks…") {
+                Button(lang.tr("Import Chrome Bookmarks…")) {
+                    Task { await ChromeImport.importFavorites() }
+                }
+                Button(lang.tr("Import Safari Bookmarks…")) {
                     Task { await SafariImport.importFavorites() }
                 }
             }
@@ -341,12 +409,24 @@ struct NewTabBookmarksView: View {
                         Image(systemName: "bookmark")
                             .font(.system(size: 30, weight: .light))
                             .foregroundStyle(.secondary)
-                        Text("No bookmarks yet")
+                        let lang = AppLanguageManager.shared
+                        Text(lang.tr("No bookmarks yet"))
                             .font(.app(14, weight: .medium))
                             .foregroundStyle(.secondary)
-                        Text("Right-click any browser tab to bookmark it here.")
+                        Text(lang.tr("Right-click any browser tab to bookmark it here."))
                             .font(.app(12))
                             .foregroundStyle(.tertiary)
+                        HStack(spacing: 8) {
+                            Button(lang.tr("Import Chrome Bookmarks…")) {
+                                Task { await ChromeImport.importFavorites() }
+                            }
+                            .controlSize(.small)
+                            Button(lang.tr("Import Safari Bookmarks…")) {
+                                Task { await SafariImport.importFavorites() }
+                            }
+                            .controlSize(.small)
+                        }
+                        .padding(.top, 6)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.top, 96)
@@ -433,7 +513,6 @@ private struct BookmarkTile: View {
     let onOpen: () -> Void
     let onOpenNewTab: () -> Void
     @State private var favorites = BrowserFavorites.shared
-    @StateObject private var icons = BrowserFaviconStore.shared
     @State private var hovering = false
 
     private var host: String {
@@ -450,7 +529,7 @@ private struct BookmarkTile: View {
                         .fill(.regularMaterial)
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.75)
-                    if let image = icons.image(for: host) {
+                    if let image = BrowserFaviconStore.shared.image(for: host) {
                         Image(nsImage: image)
                             .resizable()
                             .scaledToFit()
@@ -486,7 +565,7 @@ private struct BookmarkTile: View {
         .onHover { hovering = $0 }
         .help("\(favorite.title)\n\(favorite.url)\n⌘-click opens a new tab. Right-click to rename or move it.")
         .task(id: host) {
-            if !host.isEmpty { await icons.load(host: host) }
+            if !host.isEmpty { await BrowserFaviconStore.shared.load(host: host) }
         }
         .contextMenu { menu }
     }

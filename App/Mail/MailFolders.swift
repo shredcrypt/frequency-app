@@ -87,16 +87,19 @@ struct MailFolderGroup<AccountRow: View>: View {
                         .rotationEffect(.degrees(isOpen ? 90 : 0)).frame(width: 14, height: 22).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .fixedSize()
                 .help(isOpen ? "Hide accounts" : "Show each account")
                 .accessibilityLabel(isOpen ? "Hide \(folder.name) accounts" : "Show \(folder.name) accounts")
                 SidebarRow(filter: MailFolder.filter(folder.id, account: nil), title: folder.id == "INBOX" ? "All Inboxes" : folder.name,
                            symbol: folder.symbol, count: folder.id == "INBOX" ? model.mailUnread : nil)
             }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             if isOpen {
                 ForEach(accounts) { a in
                     accountRow(a, MailFolder.filter(folder.id, account: a.id)).padding(.leading, 14)
                 }
             }
         }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
     }
 }

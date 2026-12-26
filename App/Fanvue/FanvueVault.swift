@@ -330,9 +330,7 @@ struct FanvueChatInfo: View {
         return c % 100 == 0 ? "$\(c / 100)" : String(format: "$%.2f", Double(c) / 100)
     }
     private func date(_ v: Any?) -> Date? {
-        guard let s = v as? String, !s.isEmpty else { return nil }
-        let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f.date(from: s) ?? ISO8601DateFormatter().date(from: s)
+        StreamISO.date(v as? String)
     }
 }
 

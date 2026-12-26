@@ -2,12 +2,28 @@ import AppKit
 import os
 import SwiftUI
 
+private struct SettingsLocalizedRoot: View {
+    @State private var languageManager = AppLanguageManager.shared
+    var body: some View {
+        SettingsView()
+            .environment(AppModel.shared)
+            .environment(\.locale, languageManager.locale)
+            .onChange(of: languageManager.language) { _, _ in
+                SettingsWindow.shared.updateTitle()
+            }
+    }
+}
+
 /// Settings lives in a window that exists only while it's open. SwiftUI's built-in Settings scene
 /// keeps its whole view tree alive after you close it (~40 MB); this one is torn down on close.
 @MainActor
 final class SettingsWindow: NSObject, NSWindowDelegate {
     static let shared = SettingsWindow()
     private var window: NSWindow?
+
+    func updateTitle() {
+        window?.title = AppLanguageManager.shared.tr("Frequency Settings")
+    }
 
     static func show(tab: String? = nil) {
         if let tab { UserDefaults.standard.set(tab, forKey: "settings.tab") }
@@ -16,9 +32,9 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
 
     func show() {
         if let window { window.makeKeyAndOrderFront(nil); NSApp.activate(ignoringOtherApps: true); return }
-        let host = NSHostingController(rootView: SettingsView().environment(AppModel.shared))
+        let host = NSHostingController(rootView: SettingsLocalizedRoot())
         let w = NSWindow(contentViewController: host)
-        w.title = "Frequency Settings"
+        w.title = AppLanguageManager.shared.tr("Frequency Settings")
         w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         w.titlebarAppearsTransparent = true
         w.titleVisibility = .hidden

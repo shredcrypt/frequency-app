@@ -33,6 +33,9 @@ struct ChatListView: View {
             }
                 .snooped(model.searchText.isEmpty ? 0 : 9, keepsState: true)
                 .padding(.horizontal, 10).padding(.vertical, 8)
+            if model.isMailInboxFilter && model.searchText.isEmpty {
+                MailCategoryFilterBar()
+            }
             if studio.showBlitz && model.searchText.isEmpty {
                 StudioChatFilterBar()
             }
@@ -69,34 +72,93 @@ struct ChatListView: View {
     }
 
     private var title: String {
+        let lang = AppLanguageManager.shared
         switch model.filter {
-        case .all: return "Inbox"
-        case .work: return "Work"
-        case .personal: return "Personal"
-        case .archive: return "Archive"
-        case .lowPriority: return "Low Priority"
-        case .mail: return "All Inboxes"
+        case .all: return lang.tr("Inbox")
+        case .work: return lang.tr("Work")
+        case .personal: return lang.tr("Personal")
+        case .archive: return lang.tr("Archive")
+        case .lowPriority: return lang.tr("Low Priority")
+        case .mail: return lang.tr("All Inboxes")
         case .network(let n): return Networks.name(n)
-        case .account(let id): return model.account(id)?.displayName ?? "Account"
+        case .account(let id): return model.account(id)?.displayName ?? lang.tr("Account")
         case .instagram: return "Instagram"
-        case .webPage(let id): return BrowserModel.shared.tabs.first { $0.id == id }?.title ?? "Browser"
+        case .webPage(let id): return BrowserModel.shared.tabs.first { $0.id == id }?.title ?? lang.tr("Browser")
         case .youtube: return "YouTube"
-        case .stream: return "Stream"
-        case .history: return "History"
+        case .stream: return lang.tr("Stream")
+        case .history: return lang.tr("History")
         case .mailbox(let id, let f):
-            let name = MailFolder.name(f)
+            let name = lang.tr(MailFolder.name(f))
             return id.flatMap { model.account($0)?.remoteID }.map { "\(name) — \($0)" } ?? name
         }
     }
 
     private var emptyText: String {
+        let lang = AppLanguageManager.shared
+        if model.isMailInboxFilter {
+            if model.mailAccounts.isEmpty {
+                return lang.tr("No mail accounts yet.\nSettings → Mail to add your Gmail accounts.")
+            }
+            if model.mailCategory != .all {
+                return String(format: lang.tr("No %@ emails here."), lang.tr(model.mailCategory.title))
+            }
+            return lang.tr("Inbox zero. 🎉")
+        }
         switch model.filter {
-        case .work: return "No work chats yet.\nRight-click a chat → Move to Work, or mark a whole account as Work in Settings → Accounts."
-        case .archive: return "Nothing archived."
-        case .lowPriority: return "No low-priority chats.\nRight-click a chat → Low Priority to move it here (it stops counting toward your badge)."
-        case .mail: return model.mailAccounts.isEmpty ? "No mail accounts yet.\nSettings → Mail to add your Gmail accounts." : "Inbox zero. 🎉"
-        case .mailbox(_, let f): return "Nothing in \(MailFolder.name(f))."
-        default: return "No chats yet."
+        case .work: return lang.tr("No work chats yet.\nRight-click a chat → Move to Work, or mark a whole account as Work in Settings → Accounts.")
+        case .archive: return lang.tr("Nothing archived.")
+        case .lowPriority: return lang.tr("No low-priority chats.\nRight-click a chat → Low Priority to move it here (it stops counting toward your badge).")
+        case .mailbox(_, let f): return String(format: lang.tr("Nothing in %@."), lang.tr(MailFolder.name(f)))
+        default: return lang.tr("No chats yet.")
+        }
+    }
+}
+
+/// Gmail-style inbox category toggles (Primary, Promotions, Social, Updates, Forums, All).
+struct MailCategoryFilterBar: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let lang = AppLanguageManager.shared
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                ForEach(MailCategory.allCases) { category in
+                    let isSelected = model.mailCategory == category
+                    let label = lang.tr(category.shortTitle)
+                    let fullLabel = lang.tr(category.title)
+                    Button {
+                        model.mailCategory = category
+                        UsageTelemetry.shared.noteAction("mail_category_select", detail: category.rawValue)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: category.symbol)
+                                .font(.system(size: 9.5, weight: .semibold))
+                            Text(label)
+                                .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            Capsule().fill(isSelected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.05))
+                        )
+                        .overlay(
+                            Capsule().strokeBorder(
+                                isSelected ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08),
+                                lineWidth: 0.75
+                            )
+                        )
+                        .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+                        .fixedSize()
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .accessibilityAddTraits(isSelected ? .isSelected : [])
+                    .help(String(format: lang.tr("Show %@ emails"), fullLabel))
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 6)
         }
     }
 }
@@ -330,7 +392,7 @@ struct SearchField: View {
     var body: some View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-            TextField(placeholder, text: $text).textFieldStyle(.plain)
+            TextField(AppLanguageManager.shared.tr(placeholder), text: $text).textFieldStyle(.plain)
                 .onSubmit { onSubmit?() }
             if !text.isEmpty {
                 Button { text = "" } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }.buttonStyle(.plain)
@@ -373,7 +435,7 @@ struct SearchResultsView: View {
                 .buttonStyle(.plain)
             }
             if model.searchHits.isEmpty && model.searchText.trimmingCharacters(in: .whitespaces).count >= 2 && !(model.hasWhatsApp && WhatsAppPhone.parse(model.searchText) != .none) {
-                Text("Nothing in your chats matches.").font(.app(12)).foregroundStyle(.secondary)
+                Text(AppLanguageManager.shared.tr("Nothing in your chats matches.")).font(.app(12)).foregroundStyle(.secondary)
             }
         }
         .listStyle(.inset)

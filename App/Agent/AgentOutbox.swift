@@ -47,6 +47,10 @@ final class AgentOutbox {
     /// Moves every half minute while something waits, so old messages and the next day's follow show up by themselves.
     private(set) var now = Date()
     @ObservationIgnored private let file: URL
+    @ObservationIgnored private var tickTask: Task<Void, Never>?
+    @ObservationIgnored private static let encoder = JSONEncoder()
+    @ObservationIgnored private static let decoder = JSONDecoder()
+    @ObservationIgnored private static let reportFormatter = ISO8601DateFormatter()
 
     /// A reply written yesterday may no longer fit the conversation.
     static let messageLife: TimeInterval = 24 * 3600
@@ -56,6 +60,7 @@ final class AgentOutbox {
     init(file: URL? = nil) {
         self.file = file ?? AgentDesk.folder().appendingPathComponent("outbox.json")
         load()
+        scheduleNextTick()
     }
 
     /// The saved list is there but can't be read. Without it nobody knows what already went out, so nothing is
@@ -67,7 +72,7 @@ final class AgentOutbox {
         let was = unreadable
         unreadable = false
         if FileManager.default.fileExists(atPath: file.path) {
-            do { items = try JSONDecoder().decode([OutboxItem].self, from: Data(contentsOf: file)) } catch {
+            do { items = try Self.decoder.decode([OutboxItem].self, from: Data(contentsOf: file)) } catch {
                 unreadable = true
                 if !was { AppLog.write("outbox: the saved list couldn't be read; nothing goes out until it can: \(error)") }
                 return
@@ -121,9 +126,29 @@ final class AgentOutbox {
 
     private func old(_ i: OutboxItem) -> Bool { i.action == "message" && Date().timeIntervalSince(i.added) > Self.messageLife }
 
+    /// Schedules a lightweight wake only while something is waiting or unreadable; idle outboxes run zero timers.
+    private func scheduleNextTick() {
+        tickTask?.cancel()
+        tickTask = nil
+        let delay: Duration
+        if unreadable {
+            delay = .seconds(10)
+        } else if items.contains(where: { $0.status == .waiting }) {
+            delay = .seconds(30)
+        } else {
+            return
+        }
+        tickTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: delay)
+            guard let self, !Task.isCancelled else { return }
+            self.tick()
+        }
+    }
+
     func tick() {
-        if unreadable, abs(Date().timeIntervalSince(now)) > 10 { now = Date(); load() }
-        guard items.contains(where: { $0.status == .waiting }), abs(Date().timeIntervalSince(now)) > 30 else { return }
+        defer { scheduleNextTick() }
+        if unreadable, abs(Date().timeIntervalSince(now)) >= 10 { now = Date(); load() }
+        guard items.contains(where: { $0.status == .waiting }), abs(Date().timeIntervalSince(now)) >= 30 else { return }
         now = Date()
         let stale = items.indices.filter { items[$0].status == .waiting && old(items[$0]) }
         guard !stale.isEmpty else { return }
@@ -164,6 +189,7 @@ final class AgentOutbox {
             items.removeLast()
             return no("Frequency couldn't save the outbox, so nothing was added.")
         }
+        scheduleNextTick()
         AppLog.write("outbox: \(job.action) added for \(label), waiting for your click")
         return .success(items[items.count - 1].id)
     }
@@ -172,6 +198,7 @@ final class AgentOutbox {
         guard items.contains(where: { $0.id == id && $0.status == .waiting }) else { return false }
         items.removeAll { $0.id == id }
         save()
+        scheduleNextTick()
         return true
     }
 
@@ -237,6 +264,7 @@ final class AgentOutbox {
         items[i].pressed = false
         now = Date()
         save()
+        scheduleNextTick()
         AppLog.write("outbox: one \(items[i].action) on \(items[i].label) went back behind the button")
     }
 
@@ -264,6 +292,7 @@ final class AgentOutbox {
         items[i].done = Date()
         now = Date()
         save()
+        scheduleNextTick()
         AppLog.write("outbox: one \(items[i].action) on \(items[i].label) \(status.rawValue)")
     }
 
@@ -279,10 +308,11 @@ final class AgentOutbox {
         items = []
         unreadable = false
         save()
+        scheduleNextTick()
     }
 
     func report() -> [[String: Any]] {
-        let f = ISO8601DateFormatter()
+        let f = Self.reportFormatter
         f.timeZone = .current
         let names = Dictionary(InstagramProfiles.shared.profiles(site: "instagram").map { (InstagramProfiles.lane($0.id), $0.name) }) { a, _ in a }
         return items.map { i in
@@ -310,7 +340,7 @@ final class AgentOutbox {
         if unreadable { return false }
         do {
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try JSONEncoder().encode(items).write(to: file, options: [.atomic])
+            try Self.encoder.encode(items).write(to: file, options: [.atomic])
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
             return true
         } catch {
@@ -517,7 +547,7 @@ extension AgentRun {
         let text = InstagramSight.plain(job.message)
         try await openChat(hidden, user: job.to)
         let opened = clock
-        var before = try await steadyChat(hidden, user: job.to)
+        var before = try await steadyChat(hidden, user: job.to), beforeAt = clock
         // Exactly this text, left from a press that was cut off, is used as it is. Anything else is yours.
         let draft = InstagramSight.plain(before.chat.draft)
         guard draft.isEmpty || draft == text else { throw Failed(why: "There was already something typed in that chat, so it was left alone.") }
@@ -527,11 +557,11 @@ extension AgentRun {
             return try await self.value(hidden, js) == "yes" ? true : nil
         }
         try await gate()
-        guard let web = hidden.web else { throw Failed(why: "The page closed.") }
-        // In the Background task window you may be typing a note; that keeps the cursor.
-        if !(web.window?.firstResponder is NSText) { web.window?.makeFirstResponder(web) }
-        if draft.isEmpty { web.insertText(job.message) }
         do {
+            if draft.isEmpty {
+                let still = "(() => { const b = document.querySelector('[data-fq-box]'), a = document.activeElement; return !!(b && a && (b === a || b.contains(a))) })()"
+                guard try await hidden.typeText(job.message, still: still) else { throw Failed(why: "The message box lost the cursor while the message was typed, so it was not sent.") }
+            } else if !hidden.takeCursor() { throw Failed(why: "The page closed.") }
             var send = ""
             func ready() async throws -> Bool? {
                 guard let chat = try await look(hidden, job.to).chat else { return nil }
@@ -543,6 +573,7 @@ extension AgentRun {
             }
             // Messages can have come in while this was typed. What counts is the chat right before the press.
             before = try await steadyChat(hidden, user: job.to)
+            beforeAt = clock
             if InstagramSight.isEmpty(before.chat, besides: text), AgentOutbox.shared.hasWritten(job.id) {
                 throw Failed(why: "The chat with @\(job.to) looked empty, but Frequency has sent messages there. Instagram wasn't ready, so it was not sent.")
             }
@@ -550,11 +581,12 @@ extension AgentRun {
             // Looked up once more in the moment of the click: if Instagram turned it into another button, nothing is pressed.
             try await pressForReal(hidden, send == "text" ? "[data-fq-send]|Send" : #"[data-fq-send][aria-label="Send"], [data-fq-send]:has(svg[aria-label="Send"])"#, "Send")
         } catch {
-            // Send wasn't pressed, so the text doesn't stay behind in that chat either.
+            // Send wasn't pressed, so the text, or as much of it as was typed, doesn't stay behind in that chat either.
             if !outboxPressed { await clearDraft(hidden, text) }
             throw error
         }
-        let clicked = clock, watched = clicked.timeIntervalSince(opened)
+        // The glide to Send can take a moment after `before` was read; don't count that as time the chat was watched.
+        let clicked = clock, watched = beforeAt.timeIntervalSince(opened)
         // Instagram draws the message at once and only then sends it. So it has to be there right away, and stay.
         try await proof(hidden, text, before, from: clicked, within: 5, stays: 3, emptyBox: true, "Instagram didn't show it as sent. Check the chat.")
         // A chat page comes back as it was. A small chat on top of the profile has to be opened again.
@@ -592,9 +624,9 @@ extension AgentRun {
         }
     }
 
-    /// Takes back what was typed, and only if the box holds exactly that.
+    /// Takes back what was typed, and only if the box holds exactly that or its beginning (stopped between letters).
     private func clearDraft(_ hidden: AgentPage, _ text: String) async {
-        func left() async -> Bool { (try? await look(hidden, job.to))?.chat.map { InstagramSight.plain($0.draft) == text } ?? false }
+        func left() async -> Bool { (try? await look(hidden, job.to))?.chat.map { let d = InstagramSight.plain($0.draft); return !d.isEmpty && text.hasPrefix(d) } ?? false }
         guard await left() else { return }
         _ = try? await hidden.script("(() => { const b = document.querySelector('[data-fq-box]'); b.focus(); getSelection().selectAllChildren(b); return 'ok' })()")
         try? await Task.sleep(for: .milliseconds(100))   // the page hears about a selection a moment later

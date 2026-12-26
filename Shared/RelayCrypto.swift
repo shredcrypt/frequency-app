@@ -3,7 +3,6 @@ import Foundation
 
 /// End-to-end encryption for frames passing through the relay.
 /// AES-256-GCM with a key only the Mac and paired iPhones have (shared via the pairing QR code).
-/// (Carried over from Signal Overlay, which it replaces.)
 /// Every frame carries a timestamp and a unique id; old or repeated frames are rejected, so someone who
 /// can see relay traffic can't read it, change it, or replay an old "send" command.
 final class RelayCrypto: @unchecked Sendable {

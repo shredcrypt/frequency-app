@@ -21,8 +21,7 @@ struct FanvueFanInfo: Equatable {
         notes = r["notes"] as? String ?? ""
         notesError = r["notes_error"] as? String ?? ""
         if let s = r["last_seen_at"] as? String, !s.isEmpty {
-            let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            lastSeen = f.date(from: s) ?? ISO8601DateFormatter().date(from: s)
+            lastSeen = StreamISO.date(s)
         }
     }
 

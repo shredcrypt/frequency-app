@@ -77,6 +77,45 @@ enum UpdateLogic {
         return staged
     }
 
+    /// A newer commit detected on GitHub (`origin/<branch>`) that isn't in local `HEAD` yet.
+    struct RemoteUpdate: Equatable, Sendable {
+        let localSHA: String
+        let remoteSHA: String
+        let branch: String
+
+        var shortRemoteSHA: String { String(remoteSHA.prefix(7)) }
+    }
+
+    /// Parses `git ls-remote origin refs/heads/<branch>` output and returns the 40-char lowercase SHA.
+    static func parseLsRemoteSHA(_ output: String, branch: String = "main") -> String? {
+        let expectedRef = "refs/heads/\(branch)"
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let parts = rawLine.split(whereSeparator: { $0 == "\t" || $0 == " " })
+            guard parts.count >= 2, String(parts[1]) == expectedRef else { continue }
+            let sha = String(parts[0]).lowercased()
+            if isValidGitSHA(sha) { return sha }
+        }
+        return nil
+    }
+
+    static func isValidGitSHA(_ sha: String) -> Bool {
+        sha.count == 40 && sha.unicodeScalars.allSatisfy {
+            ("0"..."9").contains($0) || ("a"..."f").contains($0)
+        }
+    }
+
+    /// Offers a GitHub update only when `remoteSHA` differs from `localSHA` and isn't already in
+    /// local `HEAD`'s history (so local unpushed commits never trigger a false "update available").
+    static func remoteUpdate(localSHA: String, remoteSHA: String, branch: String = "main",
+                             remoteAlreadyInLocalHistory: Bool) -> RemoteUpdate? {
+        let local = localSHA.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let remote = remoteSHA.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard isValidGitSHA(local), isValidGitSHA(remote), local != remote, !remoteAlreadyInLocalHistory else {
+            return nil
+        }
+        return RemoteUpdate(localSHA: local, remoteSHA: remote, branch: branch)
+    }
+
     enum Outcome: Equatable {
         case confirmed(version: String)
         case failed(String)

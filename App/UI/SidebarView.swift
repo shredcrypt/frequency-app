@@ -53,6 +53,7 @@ struct SidebarView: View {
                         }
                     }
                 }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 8).padding(.vertical, 8)
             }
             .clipped()
@@ -60,23 +61,36 @@ struct SidebarView: View {
             VStack(spacing: 8) {
                 // Kept visible in every layout so switching is one click, never a hidden menu.
                 LayoutSwitcher()
-                HStack {
+                HStack(spacing: 6) {
                     Button { SettingsWindow.show() } label: {
-                        Label("Settings", systemImage: "gearshape").font(.app(13)).frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
+                        ViewThatFits(in: .horizontal) {
+                            Label(AppLanguageManager.shared.tr("Settings"), systemImage: "gearshape")
+                                .font(.app(13))
+                                .lineLimit(1)
+                                .fixedSize()
+                            Image(systemName: "gearshape")
+                                .font(.app(13))
+                                .fixedSize()
+                        }
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .help("Settings (⌘,)")
                     Button { showMemory.toggle() } label: { Image(systemName: "memorychip").font(.app(13)) }
                         .buttonStyle(.plain).foregroundStyle(.secondary)
+                        .fixedSize()
                         .popover(isPresented: $showMemory, arrowEdge: .top) {
                             MemoryPanel().frame(width: 430, height: 520)
                         }
                         .help("See how much memory each tab is using")
                     Button { AppLock.shared.locked = true } label: { Image(systemName: "lock").font(.app(13)) }
-                        .buttonStyle(.plain).foregroundStyle(.secondary).help("Lock Frequency (⌃⌘L) — Touch ID to open")
+                        .buttonStyle(.plain).foregroundStyle(.secondary)
+                        .fixedSize()
+                        .help("Lock Frequency (⌃⌘L) — Touch ID to open")
                 }
             }
-            .padding(12)
+            .padding(.horizontal, 10).padding(.vertical, 10)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipped()
@@ -87,12 +101,17 @@ struct SidebarView: View {
 
     private var workModeRow: some View {
         @Bindable var model = model
-        return HStack {
+        return HStack(spacing: 6) {
             Label("Work Mode", systemImage: model.workMode ? "briefcase.fill" : "briefcase")
                 .font(.app(13, weight: .medium))
-            Spacer()
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(minWidth: 0, alignment: .leading)
+            Spacer(minLength: 4)
             Toggle("", isOn: $model.workMode).toggleStyle(.switch).controlSize(.mini).labelsHidden()
+                .fixedSize()
         }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 10).padding(.vertical, 6)
         .help("Only work chats notify and count (⌘⇧W)")
     }
@@ -420,6 +439,7 @@ struct CompactMailSidebar: View {
                         SidebarTabsSection(dragging: $dragging, showTopDivider: true, sectionDragEnabled: true)
                     }
                 }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 6).padding(.bottom, 8)
             }
             .clipped()
@@ -429,7 +449,7 @@ struct CompactMailSidebar: View {
                 HStack(spacing: 6) {
                     Button { SettingsWindow.show() } label: {
                         ViewThatFits(in: .horizontal) {
-                            Label("Settings", systemImage: "gearshape")
+                            Label(AppLanguageManager.shared.tr("Settings"), systemImage: "gearshape")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .lineLimit(1)
                                 .fixedSize()
@@ -741,12 +761,13 @@ struct SidebarHeader: View {
     let title: String
     init(_ title: String) { self.title = title }
     var body: some View {
+        let label = AppLanguageManager.shared.tr(title)
         if StudioMode.shared.showChrome {
-            Text(title).font(.sidebar(10.5, weight: .semibold)).tracking(0.4)
+            Text(label).font(.sidebar(10.5, weight: .semibold)).tracking(0.4)
                 .foregroundStyle(Color.secondary.opacity(0.85))
                 .padding(.horizontal, 12).padding(.top, 16).padding(.bottom, 4)
         } else {
-            Text(title).font(.sidebar(11, weight: .semibold)).foregroundStyle(.secondary)
+            Text(label).font(.sidebar(11, weight: .semibold)).foregroundStyle(.secondary)
                 .padding(.horizontal, 10).padding(.top, 14).padding(.bottom, 2)
         }
     }
@@ -784,15 +805,12 @@ struct SidebarRow: View {
     var count: Int? = nil
     var state: String = ""
     var detail: String = ""
-    /// Mail account names can be long. Give them room to wrap instead of hiding the middle in "...".
-    var wraps = false
 
     init(filter: InboxFilter, title: String, symbol: String, count: Int?) {
         self.filter = filter; self.title = title; self.symbol = symbol; self.count = count
     }
     init(filter: InboxFilter, title: String, network: String, state: String, detail: String, count: Int? = nil) {
         self.filter = filter; self.title = title; self.network = network; self.state = state; self.detail = detail; self.count = count
-        self.wraps = true
     }
 
     var body: some View {
@@ -800,28 +818,34 @@ struct SidebarRow: View {
         let studio = StudioMode.shared.showChrome
         // Classic draws white on a solid blue block; Studio keeps normal text on a soft tint.
         let onSolid = selected && !studio
+        let displayTitle = title.contains("@") ? title : AppLanguageManager.shared.tr(title)
         Button { model.filter = filter } label: {
             HStack(spacing: 8) {
                 if let network {
                     NetworkBadge(network: network, size: 16)
+                        .fixedSize()
                 } else if let symbol {
                     Image(systemName: symbol).font(.sidebar(13)).frame(width: CGFloat(16).z).foregroundStyle(onSolid ? .white : Color.accentColor)
+                        .fixedSize()
                 }
-                Text(title)
+                Text(displayTitle)
                     .font(.sidebar(13, weight: studio && selected ? .semibold : .regular))
-                    .lineLimit(wraps ? 2 : 1)
-                    .truncationMode(.tail)
-                    .multilineTextAlignment(.leading)
-                    .fixedSize(horizontal: false, vertical: wraps)
+                    .lineLimit(1)
+                    .truncationMode(title.contains("@") ? .middle : .tail)
+                    .frame(minWidth: 0, alignment: .leading)
                 Spacer(minLength: 4)
                 if let count, count > 0 {
                     Text("\(count)").font(.sidebar(11, weight: .semibold))
+                        .monospacedDigit()
+                        .fixedSize()
+                        .layoutPriority(1)
                         .foregroundStyle(onSolid ? Color.white : (studio && selected ? Color.accentColor : Color.secondary))
                 }
                 if !state.isEmpty && state != "connected" {
-                    StateDot(state: state).help(detail.isEmpty ? state : detail)
+                    StateDot(state: state).fixedSize().help(detail.isEmpty ? state : detail)
                 }
             }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             .foregroundStyle(onSolid ? .white : .primary)
             .padding(.horizontal, CGFloat(10).z).padding(.vertical, CGFloat(6).z)
             .snooped(9)
@@ -829,6 +853,7 @@ struct SidebarRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .help(displayTitle)
     }
 }
 
@@ -851,11 +876,18 @@ struct SidebarTabRow: View {
         Button { model.openTab(tab) } label: {
             HStack(spacing: 7) {
                 TabIcon(tab: tab)
-                Text(tab.title).font(.tab(13, weight: selected ? .semibold : .regular)).lineLimit(1)
+                    .fixedSize()
+                Text(tab.title)
+                    .font(.tab(13, weight: selected ? .semibold : .regular))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(minWidth: 0, alignment: .leading)
                 Spacer(minLength: 4)
                 TabCountBadge(tab: tab, count: model.unread(for: tab), asleep: asleep, selected: onSolid)
+                    .fixedSize()
+                    .layoutPriority(1)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             .foregroundStyle(onSolid ? .white : .primary)
             .padding(.horizontal, CGFloat(10).z).padding(.vertical, CGFloat(6).z)
             .snooped(9)

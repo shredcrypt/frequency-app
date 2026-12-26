@@ -40,7 +40,7 @@ struct RootView: View {
                     }
                 }
                 .navigationSplitViewColumnWidth(min: sidebarShown ? 195 : 0,
-                                                ideal: sidebarShown ? max(210, model.sidebarWidth) : 0,
+                                                ideal: sidebarShown ? max(220, model.sidebarWidth) : 0,
                                                 max: sidebarShown ? 560 : 0)
                 .onGeometryChange(for: CGFloat.self) { proxy in
                     proxy.size.width

@@ -52,6 +52,11 @@ struct CommandPalette: View {
                 model.selectedChatID = c.id
             })
         }
+        if BoxPlaceSearch.matches(q) {
+            out.append(PaletteItem(id: "cmd-boxplace", title: MessageBoxPlace.shared.moveTitle, subtitle: "⌥⌘B", symbol: "rectangle.topthird.inset.filled", network: nil) {
+                MessageBoxPlace.shared.set(!MessageBoxPlace.shared.atTop, via: "command bar")
+            })
+        }
         return Array(out.prefix(40))
     }
 
@@ -470,7 +475,9 @@ private struct UniversalCommandBar: View {
 
         // Actions.
         out += best(actions().compactMap { item in
-            guard let score = rank(item.title, item.subtitle, item.id) else { return nil }
+            var score = rank(item.title, item.subtitle, item.id)
+            if item.id == "act-boxplace", !empty { score = BoxPlaceSearch.matches(q) ? score ?? 6 : nil }
+            guard let score else { return nil }
             var copy = item
             copy.score = score
             return copy
@@ -520,7 +527,7 @@ private struct UniversalCommandBar: View {
 
         // Settings.
         if !empty {
-            for entry in SettingsSearch.matches(q).prefix(6) {
+            for entry in SettingsSearch.matches(q, translate: { AppLanguageManager.shared.tr($0) }).prefix(6) {
                 out.append(UniversalItem(
                     id: "set-\(entry.id)", category: .settings, title: entry.title, subtitle: entry.place,
                     icon: .symbol("gearshape.fill", .gray)
@@ -560,6 +567,9 @@ private struct UniversalCommandBar: View {
             "briefcase.fill", .brown) { model.workMode.toggle() }
         add("act-snooper", Snooper.shared.on ? "Turn Off Snooper Mode" : "Turn On Snooper Mode", "⌘⇧S",
             "eye.slash.fill", .gray, "blur privacy") { Snooper.shared.toggle() }
+        add("act-boxplace", MessageBoxPlace.shared.moveTitle, "⌥⌘B", "rectangle.topthird.inset.filled", .teal, "Where you type in a chat") {
+            MessageBoxPlace.shared.set(!MessageBoxPlace.shared.atTop, via: "command bar")
+        }
         add("act-memory", "Free Page Memory", "⌥⌘M", "leaf.fill", .green, "ram unload") {
             for tab in model.allTabs where tab.filter.isFullPane { model.unloadTab(tab) }
             AppLog.write("memory: freed page memory from the command bar")

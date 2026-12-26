@@ -225,10 +225,22 @@ final class BrowserHistory {
         cachedPrepared = nil
     }
 
+    /// The saved file is there but couldn't be opened: nothing is saved over it.
+    @ObservationIgnored private var cannotSave = false
+
     private func load() {
-        guard let data = try? Data(contentsOf: self.file) else { return }
-        do {
-            let decoded = try JSONDecoder().decode([HistoryItem].self, from: data)
+        let read = SavedList.read([HistoryItem].self, from: self.file)
+        switch read.problem {
+        case nil: break
+        case .keptAs(let name):
+            message = String(format: AppLanguageManager.shared.tr("Your history file was damaged. It is kept as “%@” and a new list was started."), name)
+            AppLog.write("browser: the history file was damaged and is kept as \(name)")
+        case .untouched(let why):
+            cannotSave = true
+            message = String(format: AppLanguageManager.shared.tr("Your history couldn't be opened, so nothing is saved over it. Restart Frequency to try again. (%@)"), why)
+            AppLog.write("browser: history couldn't be opened, saving is off until a restart: \(why)")
+        }
+        if let decoded = read.list {
             var dedupedItems: [HistoryItem] = []
             var dedupedKeys: [String] = []
             var seen: [String: Int] = [:]
@@ -246,14 +258,6 @@ final class BrowserHistory {
             itemCanonicalKeys = dedupedKeys
             canonicalToIndex = seen
             cachedPrepared = nil
-        } catch {
-            items = []
-            itemCanonicalKeys = []
-            canonicalToIndex = [:]
-            cachedPrepared = nil
-            let plain = "History couldn't be read: \(error.localizedDescription)"
-            message = plain
-            AppLog.write("browser: \(plain)")
         }
     }
 
@@ -270,7 +274,7 @@ final class BrowserHistory {
     private func flushSave(sync: Bool) {
         saveWorkItem?.cancel()
         saveWorkItem = nil
-        guard dirty else {
+        guard dirty, !cannotSave else {
             if sync { ioQueue.sync {} }
             return
         }
@@ -286,10 +290,10 @@ final class BrowserHistory {
                     self?.message = nil
                 }
             } catch {
-                let plain = "History couldn't be saved: \(error.localizedDescription)"
+                let why = error.localizedDescription
                 Task { @MainActor [weak self] in
-                    self?.message = plain
-                    AppLog.write("browser: \(plain)")
+                    self?.message = String(format: AppLanguageManager.shared.tr("History couldn't be saved: %@"), why)
+                    AppLog.write("browser: history couldn't be saved: \(why)")
                 }
             }
         }

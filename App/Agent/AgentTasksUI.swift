@@ -179,3 +179,77 @@ private struct AgentThumbnail: View {
         }
     }
 }
+
+/// Settings → AI on Websites. The switches are `AgentRules`; they count at once.
+struct AgentSettings: View {
+    @AppStorage(AgentRules.Key.on) private var on = true
+    @AppStorage(AgentRules.Key.press) private var press = true
+    @AppStorage(AgentRules.Key.chats) private var chats = true
+    @AppStorage(AgentRules.Key.glide) private var glide = true
+    @AppStorage(AgentRules.Key.wobble) private var wobble = true
+    @AppStorage(AgentRules.Key.pauses) private var pauses = true
+    @AppStorage(AgentRules.Key.letters) private var letters = true
+    @AppStorage(AgentRules.Key.scroll) private var scroll = true
+    @AppStorage(AgentRules.Key.slow) private var slow = false
+    @AppStorage(AgentRules.Key.covered) private var covered = true
+    @AppStorage(AgentRules.Key.pages) private var pages = AgentJob.maxActive
+
+    private var chosen: AgentRules {
+        AgentRules(on: on, press: press, chats: chats, glide: glide, wobble: wobble, pauses: pauses, letters: letters, scroll: scroll,
+                   slow: slow, covered: covered, pages: pages)
+    }
+
+    var body: some View {
+        SettingsForm(section: "AI on Websites") {
+            Section {
+                StudioSectionHeader(section: "AI on Websites")
+            }
+            Section {
+                SettingToggle(SettingsIndex.aiWeb, isOn: $on)
+                Group {
+                    SettingToggle(SettingsIndex.aiWebPress, isOn: $press)
+                    SettingToggle(SettingsIndex.aiWebChats, isOn: $chats)
+                }
+                .disabled(!on)
+            } header: {
+                SettingsHeader(SettingsIndex.aiWeb)
+            } footer: {
+                SettingHelp("On Instagram, the AI never follows or sends by itself. That always waits for your Send button, whatever you choose here.")
+            }
+            Section {
+                Group {
+                    SettingToggle(SettingsIndex.aiWebGlide, isOn: $glide)
+                    SettingToggle(SettingsIndex.aiWebWobble, isOn: $wobble).disabled(!glide)
+                    SettingToggle(SettingsIndex.aiWebPauses, isOn: $pauses)
+                    SettingToggle(SettingsIndex.aiWebLetters, isOn: $letters)
+                    SettingToggle(SettingsIndex.aiWebScroll, isOn: $scroll)
+                    SettingToggle(SettingsIndex.aiWebSlow, isOn: $slow)
+                }
+                .disabled(!on || !press)
+            } header: {
+                SettingsHeader(SettingsIndex.aiWebGlide)
+            } footer: {
+                SettingHelp("These work the same on every website, Instagram too, also after you press Send there.")
+            }
+            Section {
+                SettingToggle(SettingsIndex.aiWebCovered, isOn: $covered)
+                    .disabled(!on || !press)
+                VStack(alignment: .leading, spacing: 4) {
+                    Picker(SettingsIndex.aiWebPages.title, selection: $pages) {
+                        ForEach(1...AgentJob.maxActive, id: \.self) { Text("\($0)").tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    SettingHelp(SettingsIndex.aiWebPages)
+                }
+                .disabled(!on)
+                Button("Use Recommended Settings") {
+                    for key in AgentRules.Key.all { UserDefaults.standard.removeObject(forKey: key) }
+                }
+                .disabled(chosen == AgentRules())
+            } header: { SettingsHeader(SettingsIndex.aiWebCovered) }
+        }
+        .onChange(of: chosen) { _, r in
+            AppLog.write("settings: AI on Websites on=\(r.on) click=\(r.press) chats=\(r.chats) glide=\(r.glide) wobble=\(r.wobble) pauses=\(r.pauses) letters=\(r.letters) scroll=\(r.scroll) slow=\(r.slow) covered=\(r.covered) pages=\(r.pages)")
+        }
+    }
+}

@@ -223,6 +223,7 @@ final class CoreClient {
 
     @discardableResult
     func call(_ method: String, _ params: [String: Any] = [:]) async throws -> Any? {
+        if let practice = PracticeChats.handle(method, params) { return try practice.get() } // Frequency Test's made-up chats
         guard let stdin else { throw CoreError.disconnected }
         nextID += 1
         let id = nextID

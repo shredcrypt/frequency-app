@@ -210,6 +210,7 @@ targets:
       - path: App/Browser/BrowserSuggest.swift
       - path: App/Browser/BrowserOpenTabRelay.swift
       - path: App/Browser/ClosedTabs.swift
+      - path: App/Browser/ChromeBookmarkParser.swift
       - path: App/Model/ScheduleTime.swift
       - path: App/Mail/MailBodySizing.swift
       - path: App/Mail/FromOptions.swift
@@ -219,6 +220,7 @@ targets:
       - path: App/Model/NotifyRoute.swift
       - path: App/Model/NotificationSoundPolicy.swift
       - path: App/UI/SettingsSearch.swift
+      - path: App/UI/ChatOrder.swift
       - path: App/AI/AIDraftLogic.swift
       - path: App/UI/StudioLogic.swift
       - path: App/UI/WindowShortcuts.swift

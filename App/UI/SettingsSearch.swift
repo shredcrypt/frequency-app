@@ -17,17 +17,23 @@ struct SettingsEntry: Hashable, Identifiable {
 
 enum SettingsSearch {
     /// The Settings tabs, left to right. These names are also the saved `settings.tab` values.
-    static let sections = ["Studio Mode", "Accounts", "Mail", "Chat", "Layout", "Browser", "Notifications", "AI", "Fanvue", "iPhone", "Safety", "Privacy"]
+    static let sections = ["Studio Mode", "Accounts", "Mail", "Chat", "Layout", "Browser", "Notifications", "AI", "AI on Websites", "Fanvue", "iPhone", "Safety", "Privacy"]
 
     /// Settings whose label or help matches every word typed, best matches first.
     /// Empty (or only spaces) → every setting, in page order.
-    static func matches(_ query: String, in entries: [SettingsEntry] = SettingsIndex.all) -> [SettingsEntry] {
+    /// Optional `translate` lets localized UI strings match queries in the active language as well as English.
+    static func matches(_ query: String, in entries: [SettingsEntry] = SettingsIndex.all, translate: ((String) -> String)? = nil) -> [SettingsEntry] {
         let words = normalize(query).split(separator: " ").map(String.init)
         guard !words.isEmpty else { return entries }
         var scored: [(score: Int, index: Int, entry: SettingsEntry)] = []
         for (i, e) in entries.enumerated() {
-            let title = normalize(e.title)
-            let rest = normalize([e.help, e.group, e.section, e.keywords].joined(separator: " "))
+            let localizedTitle = translate.map { $0(e.title) } ?? ""
+            let title = normalize(localizedTitle.isEmpty || localizedTitle == e.title ? e.title : "\(e.title) \(localizedTitle)")
+            var restParts = [e.help, e.group, e.section, e.keywords]
+            if let translate {
+                restParts.append(contentsOf: [translate(e.help), translate(e.group), translate(e.section)])
+            }
+            let rest = normalize(restParts.joined(separator: " "))
             var score = 0
             var all = true
             for w in words {
@@ -77,6 +83,9 @@ enum SettingsIndex {
     static let mailQuick = SettingsEntry(section: "Mail", group: "Quick replies", title: "Quick replies", help: "", keywords: "canned reply template")
 
     // Chat
+    static let boxAtTop = SettingsEntry(section: "Chat", group: "Message box", title: "Message box at the top",
+        help: "You type right under the chat's name, and the newest message is right under the box: newer is always higher. When off, the box is at the bottom. Option-Command-B switches it from any chat.",
+        keywords: "input text field composer top bottom notch")
     static let gif = SettingsEntry(section: "Chat", group: "GIF search", title: "GIF search key",
         help: "Paste a Tenor or GIPHY key to search GIFs in chats.", keywords: "gif tenor giphy key")
     static let unarchive = SettingsEntry(section: "Chat", group: "Archive", title: "Bring archived chats back when a new message arrives",
@@ -86,6 +95,9 @@ enum SettingsIndex {
         keywords: "instagram limit slow rate")
 
     // Layout
+    static let language = SettingsEntry(section: "Layout", group: "Language", title: "App language",
+        help: "Switch Frequency between English and Traditional Chinese (繁體中文).",
+        keywords: "language chinese traditional 語言 繁體中文 中文 english")
     static let tabWidth = SettingsEntry(section: "Layout", group: "Tabs", title: "Width of every tab",
         help: "Every tab on the top bar uses this same width.", keywords: "tab size wide narrow")
     static let tabText = SettingsEntry(section: "Layout", group: "Tabs", title: "Tab text size",
@@ -105,6 +117,9 @@ enum SettingsIndex {
         keywords: "ram memory speed fast flow")
 
     // Browser
+    static let importBookmarks = SettingsEntry(section: "Browser", group: "Bookmarks", title: "Import bookmarks from Chrome or Safari",
+        help: "Bring your saved browser bookmarks and folders straight into Frequency.",
+        keywords: "chrome safari import bookmarks favourites 書籤 匯入")
     static let blockAds = SettingsEntry(section: "Browser", group: "Web pages", title: "Block ads and trackers",
         help: "Stops ad and tracker requests before they are sent. Works on pages already open.", keywords: "adblock ads trackers privacy")
     static let defaultBrowser = SettingsEntry(section: "Browser", group: "Web pages", title: "Make Frequency the default browser",
@@ -166,6 +181,30 @@ enum SettingsIndex {
     static let phoneKeep = SettingsEntry(section: "iPhone", group: "Keep the iPhone app working", title: "Keep the iPhone app working",
         help: "", keywords: "phone 7 days install renew")
 
+    // AI on Websites (AgentTasksUI.swift)
+    static let aiWeb = SettingsEntry(section: "AI on Websites", group: "What the AI may do", title: "Let the AI use websites",
+        help: "Off stops everything at once, also what it is doing right now.", keywords: "claude agent background computer use stop disable")
+    static let aiWebPress = SettingsEntry(section: "AI on Websites", group: "What the AI may do", title: "Let the AI click and type",
+        help: "Off: it can only open pages and read them.", keywords: "claude agent read only cursor mouse keyboard typing")
+    static let aiWebChats = SettingsEntry(section: "AI on Websites", group: "What the AI may do", title: "Let the AI open Instagram chats",
+        help: "It reads the chat and sends nothing, but opening a chat marks it as seen.", keywords: "claude agent instagram read seen")
+    static let aiWebGlide = SettingsEntry(section: "AI on Websites", group: "How the mouse and keyboard move", title: "Move the mouse to each button",
+        help: "The mouse travels to the button and then clicks. You can see it when you watch a task. Off: it clicks right away.", keywords: "claude agent cursor human movement glide animation natural")
+    static let aiWebWobble = SettingsEntry(section: "AI on Websites", group: "How the mouse and keyboard move", title: "Move like a real hand",
+        help: "Every move is different: its own curve and speed, a little wobble, sometimes a bit too far and back. Off: always the same smooth curve.", keywords: "claude agent human natural wobble shake random cursor")
+    static let aiWebPauses = SettingsEntry(section: "AI on Websites", group: "How the mouse and keyboard move", title: "Short pauses",
+        help: "Small stops before a click, while the button is held down, and between steps. Up to about a second each.", keywords: "claude agent human natural wait delay random")
+    static let aiWebLetters = SettingsEntry(section: "AI on Websites", group: "How the mouse and keyboard move", title: "Type letter by letter",
+        help: "With a natural rhythm, 15 seconds at most for a long text. Off: the whole text appears at once.", keywords: "claude agent human keyboard typing rhythm speed")
+    static let aiWebScroll = SettingsEntry(section: "AI on Websites", group: "How the mouse and keyboard move", title: "Scroll smoothly",
+        help: "The page glides to the button. Off: it jumps there.", keywords: "claude agent human scrolling jump")
+    static let aiWebSlow = SettingsEntry(section: "AI on Websites", group: "How the mouse and keyboard move", title: "Take it slow",
+        help: "Waits 2 seconds after every click and every typed text, so you have time to look and press Pause. Tasks take longer.", keywords: "claude agent speed pause wait delay slower")
+    static let aiWebCovered = SettingsEntry(section: "AI on Websites", group: "How it works", title: "Press buttons that are covered",
+        help: "When a banner or pop-up is on top of a button, the AI presses the button anyway. Off: it stops and says so.", keywords: "claude agent banner cookie popup")
+    static let aiWebPages = SettingsEntry(section: "AI on Websites", group: "How it works", title: "Pages open at the same time",
+        help: "Fewer pages use less memory (about 150 to 300 MB each while open). Other tasks wait their turn.", keywords: "claude agent memory ram parallel tasks")
+
     // Safety
     static let safety = SettingsEntry(section: "Safety", group: "Sending limits", title: "Sending limits for each app",
         help: "Frequency paces what you send so you stay at half of each app's limit.", keywords: "rate limit pace slow ban safe")
@@ -216,12 +255,13 @@ enum SettingsIndex {
     static let all: [SettingsEntry] = [
         accounts, profiles, vpnTunnels, linkApp,
         mailGoogle, mailAccounts, mailUndo, mailSignatures, mailQuick,
-        gif, unarchive, igPacing,
-        tabWidth, tabText, sidebarText, pageStrip, pageZoom, compactMail, compactTabsAboveMail, keepLoaded,
-        blockAds, defaultBrowser, passwords, addPassword, browserKeepAll, keepSites, neverSaveSites,
+        boxAtTop, gif, unarchive, igPacing,
+        language, tabWidth, tabText, sidebarText, pageStrip, pageZoom, compactMail, compactTabsAboveMail, keepLoaded,
+        importBookmarks, blockAds, defaultBrowser, passwords, addPassword, browserKeepAll, keepSites, neverSaveSites,
         ytLean, ytComments, ytQueue, ytTracking, ytH264, ytRecommended,
         notifMac, notifPerApp, notifSounds, hideText, testNotif,
         aiKey, aiBackups, aiDrafts, aiPopup, aiHow, aiStyle, aiModels,
+        aiWeb, aiWebPress, aiWebChats, aiWebGlide, aiWebWobble, aiWebPauses, aiWebLetters, aiWebScroll, aiWebSlow, aiWebCovered, aiWebPages,
         fanvueAccount, fanvueCaptions,
         phonePair, phoneKeep,
         safety,

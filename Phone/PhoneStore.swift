@@ -208,6 +208,8 @@ final class PhoneStore {
             if network == nil { saveCachedChats(list) }
         case .messages(let chatID, let list, let more, let older):
             if older { messages[chatID] = list + (messages[chatID] ?? []).filter { m in !list.contains { $0.id == m.id } } }
+            // Any change to the open chat reads its latest page again: the older pages you loaded stay.
+            else if let kept = LoadedPages.older(than: list, in: messages[chatID] ?? [], ts: \.ts) { messages[chatID] = kept + list; break }
             else { messages[chatID] = list }
             hasMore[chatID] = more
             // Only the open chat (and a couple of recent ones) stay in memory.

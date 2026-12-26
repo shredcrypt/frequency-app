@@ -52,7 +52,7 @@ enum CharacterPalette {
     }
 }
 
-// The floating reply cards — a port of Signal Overlay's behaviour:
+// The floating reply cards:
 // • cards sit at the bottom-right (macOS's own notifications use the top-right);
 // • a card appears the moment a message arrives (showing "drafting…"), one card per chat, collecting
 //   up to 6 unanswered messages;

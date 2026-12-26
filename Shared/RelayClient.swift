@@ -3,7 +3,7 @@ import os
 
 /// One side's connection to the relay (Mac or iPhone). Both only connect *out*, so it works behind
 /// any VPN or network. Every frame is end-to-end encrypted with RelayCrypto.
-/// (From Signal Overlay, with its fixes: a fresh cache-free URLSession per connection — reusing one
+/// (A fresh cache-free URLSession per connection — reusing one
 /// kept every TLS handshake in memory, 1+ GB after a day — and backoff that only resets after a
 /// connection stayed up a minute.)
 @MainActor

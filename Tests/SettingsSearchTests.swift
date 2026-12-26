@@ -50,6 +50,12 @@ final class SettingsSearchTests: XCTestCase {
         XCTAssertEqual(Set(SettingsSearch.sections).count, SettingsSearch.sections.count)
     }
 
+    func testAIOnWebsitesIsFound() {
+        for words in ["take it slow", "ai websites", "click and type"] {
+            XCTAssertEqual(SettingsSearch.matches(words).first?.section, "AI on Websites", words)
+        }
+    }
+
     func testPlace() {
         XCTAssertEqual(SettingsIndex.ytLean.place, "Browser › YouTube")
     }

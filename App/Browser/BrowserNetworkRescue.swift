@@ -161,7 +161,7 @@ final class BrowserNetworkRescue {
                                           headers: ["Accept": "application/dns-json"],
                                           mode: .memory(1_000_000))
                 guard let body = reply.body,
-                      let json = try? JSONDecoder().decode(DNSAnswer.self, from: body) else { continue }
+                      let json = try? Self.dnsDecoder.decode(DNSAnswer.self, from: body) else { continue }
                 found += json.Answer?.compactMap { $0.data } ?? []
             } catch {
                 AppLog.write("browser download: public DNS \(type) lookup failed (\(error.localizedDescription))")
@@ -306,13 +306,23 @@ final class BrowserNetworkRescue {
         return !page.contains(where: { type.contains($0) })
     }
 
+    private static let dnsDecoder = JSONDecoder()
+    private static let filenameUTF8RE = try! NSRegularExpression(pattern: #"filename\*=UTF-8''([^;]+)"#, options: [.caseInsensitive])
+    private static let filenamePlainRE = try! NSRegularExpression(pattern: #"filename="?([^";]+)"?"#, options: [.caseInsensitive])
+    private static let redirectRegexes: [NSRegularExpression] = [
+        try! NSRegularExpression(pattern: #"mac_redirect\s*=\s*['"]([^'"]+)['"]"#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"window\.location\.replace\s*\(\s*['"]([^'"]+)['"]"#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"window\.location(?:\.href)?\s*=\s*['"]([^'"]+)['"]"#, options: [.caseInsensitive]),
+        try! NSRegularExpression(pattern: #"http-equiv=['"]refresh['"][^>]+content=['"][^;]*;\s*url=([^'"]+)['"]"#, options: [.caseInsensitive]),
+    ]
+
     private static func fileName(headers: [String: String], url: URL) -> String {
         if let disposition = headers["content-disposition"] {
-            if let match = Self.capture(#"filename\*=UTF-8''([^;]+)"#, in: disposition)?.first,
+            if let match = Self.firstCapture(Self.filenameUTF8RE, in: disposition),
                let decoded = match.removingPercentEncoding {
                 return Self.cleanName(decoded)
             }
-            if let match = Self.capture(#"filename="?([^";]+)"?"#, in: disposition)?.first {
+            if let match = Self.firstCapture(Self.filenamePlainRE, in: disposition) {
                 return Self.cleanName(match)
             }
         }
@@ -328,14 +338,8 @@ final class BrowserNetworkRescue {
     /// JavaScript redirects, AppsFlyer's `mac_redirect`, and meta-refresh pages.
     private static func pageRedirect(in body: Data) -> String? {
         let html = String(data: body, encoding: .utf8) ?? String(decoding: body, as: UTF8.self)
-        let patterns = [
-            #"mac_redirect\s*=\s*['"]([^'"]+)['"]"#,
-            #"window\.location\.replace\s*\(\s*['"]([^'"]+)['"]"#,
-            #"window\.location(?:\.href)?\s*=\s*['"]([^'"]+)['"]"#,
-            #"http-equiv=['"]refresh['"][^>]+content=['"][^;]*;\s*url=([^'"]+)['"]"#,
-        ]
-        for pattern in patterns {
-            guard let match = capture(pattern, in: html)?.first else { continue }
+        for regex in Self.redirectRegexes {
+            guard let match = firstCapture(regex, in: html) else { continue }
             let decoded = match.replacingOccurrences(of: #"\u003D"#, with: "=")
                 .replacingOccurrences(of: #"\u0026"#, with: "&")
                 .replacingOccurrences(of: #"\u003A"#, with: ":")
@@ -348,15 +352,12 @@ final class BrowserNetworkRescue {
         return nil
     }
 
-    private static func capture(_ pattern: String, in text: String) -> [String]? {
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+    private static func firstCapture(_ regex: NSRegularExpression, in text: String) -> String? {
         let range = NSRange(text.startIndex..., in: text)
-        let matches = regex.matches(in: text, range: range)
-        guard !matches.isEmpty else { return nil }
-        return matches.compactMap { match in
-            guard match.numberOfRanges > 1, let r = Range(match.range(at: 1), in: text) else { return nil }
-            return String(text[r])
-        }
+        guard let match = regex.firstMatch(in: text, range: range),
+              match.numberOfRanges > 1,
+              let r = Range(match.range(at: 1), in: text) else { return nil }
+        return String(text[r])
     }
 
     private static func canRescue(_ host: String) -> Bool {

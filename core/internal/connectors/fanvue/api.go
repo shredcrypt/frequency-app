@@ -1,7 +1,7 @@
 // Package fanvue connects a Fanvue creator account through Fanvue's official API (OAuth).
 // Messages are checked every ~15 s (Fanvue's instant webhooks need a public server, which a Mac
 // app doesn't have); posts are scheduled with Fanvue's own publishAt, so they go out even when
-// the Mac is off. Captions come from Mistral's vision model, like the old Fanvue app.
+// the Mac is off. Captions come from Mistral's vision model.
 package fanvue
 
 import (

@@ -40,7 +40,11 @@ final class AgentDesk {
 
     private struct Refusal: Error { var reply: String; var label: String; var reason: String }
 
-    private var timer: Timer?
+    private var watchQueue = DispatchQueue(label: "frequency.agent.watch", qos: .utility)
+    private var dirWatchers: [DispatchSourceFileSystemObject] = []
+    private var fallbackTimer: Timer?
+    private var legacyFlushTimer: Timer?
+    private var scanScheduled = false
     private var queue: [Ask] = []
     private var runs: [AgentRun] = []
     /// Test app only: runs a check started itself.
@@ -64,10 +68,55 @@ final class AgentDesk {
                 AppLog.write("agent: couldn't prepare the background ask folder: \(problem)")
                 return
             }
-            self?.timer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
-                Task { @MainActor in self?.tick() }
-            }
+            guard let self else { return }
+            self.installWatchers()
+            self.scanRequests()
             AppLog.write("agent: background asks are on")
+        }
+    }
+
+    /// Watches `agent/` (legacy `request.json`) and `agent/requests/` via kqueue so idle MainActor
+    /// wakeups drop to zero and incoming asks are picked up immediately instead of polling every 400ms.
+    private func installWatchers() {
+        for w in dirWatchers { w.cancel() }
+        dirWatchers.removeAll()
+        fallbackTimer?.invalidate()
+        fallbackTimer = nil
+
+        var ok = true
+        for dir in [Self.folder(), Self.requests] {
+            let fd = open(dir.path, O_EVTONLY)
+            guard fd >= 0 else {
+                ok = false
+                AppLog.write("agent: couldn't watch \(dir.lastPathComponent) via kqueue; falling back to timer")
+                continue
+            }
+            let source = DispatchSource.makeFileSystemObjectSource(
+                fileDescriptor: fd,
+                eventMask: [.write, .rename, .extend],
+                queue: watchQueue
+            )
+            source.setEventHandler { [weak self] in
+                Task { @MainActor [weak self] in self?.scheduleScan() }
+            }
+            source.setCancelHandler { close(fd) }
+            source.resume()
+            dirWatchers.append(source)
+        }
+        if !ok {
+            fallbackTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.scanRequests() }
+            }
+        }
+    }
+
+    private func scheduleScan() {
+        guard !scanScheduled else { return }
+        scanScheduled = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            self.scanScheduled = false
+            self.scanRequests()
         }
     }
 
@@ -96,7 +145,7 @@ final class AgentDesk {
         }
     }
 
-    private func tick() {
+    private func scanRequests() {
         let old = Self.folder().appendingPathComponent("request.json")
         if let data = try? Data(contentsOf: old) {
             try? FileManager.default.removeItem(at: old)
@@ -111,7 +160,6 @@ final class AgentDesk {
         }
         startWaiting()
         flushLegacy()
-        AgentOutbox.shared.tick()
     }
 
     private func take(_ data: Data, legacy: Bool) {
@@ -144,6 +192,12 @@ final class AgentDesk {
                 return
             }
             if job.op == "accounts" { return answer(accountsReply(id: job.id), id: job.id, legacy: legacy) }
+            if let why = AgentRules.current.refusal(job) {
+                answer(["ok": false, "error": why], id: job.id, legacy: legacy)
+                AgentActivity.shared.refused(label: "The AI", host: URL(string: job.url)?.host ?? "", reason: "was stopped by your settings (AI on Websites)")
+                AppLog.write("agent: refused site=\(job.site): switched off in Settings")
+                return
+            }
             switch target(for: job) {
             case .failure(let no):
                 answer(["ok": false, "error": no.reply], id: job.id, legacy: legacy)
@@ -259,7 +313,7 @@ final class AgentDesk {
             // A paused task, or one waiting for you, does no work, so it doesn't hold up the others.
             let active = runs.filter { $0.task.handoff == nil && AgentActivity.shared.pauses[$0.target.lane] == nil }.count
             let laneBusy = AgentJob.runsAlone(ask.job.site) && runs.contains { $0.target.lane == ask.target.lane }
-            let room = active < AgentJob.maxActive || AgentActivity.shared.pauses[ask.target.lane] != nil
+            let room = active < AgentRules.current.pages || AgentActivity.shared.pauses[ask.target.lane] != nil
             guard room, !laneBusy else { i += 1; continue }
             queue.remove(at: i)
             let run = AgentRun(job: ask.job, target: ask.target, legacy: ask.legacy, asked: ask.at)
@@ -354,12 +408,27 @@ final class AgentDesk {
     }
 
     private func flushLegacy() {
-        guard !legacyOutbox.isEmpty, Date().timeIntervalSince(legacyWrote) > 1.2 else { return }
+        legacyFlushTimer?.invalidate()
+        legacyFlushTimer = nil
+        guard !legacyOutbox.isEmpty else { return }
+        let elapsed = Date().timeIntervalSince(legacyWrote)
+        guard elapsed > 1.2 else {
+            let delay = max(0.05, 1.25 - elapsed)
+            legacyFlushTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
+                Task { @MainActor in self?.flushLegacy() }
+            }
+            return
+        }
         do {
             try legacyOutbox.removeFirst().write(to: Self.folder().appendingPathComponent("reply.json"), options: .atomic)
             legacyWrote = Date()
         } catch {
             AppLog.write("agent: couldn't write the answer: \(error.localizedDescription)")
+        }
+        if !legacyOutbox.isEmpty {
+            legacyFlushTimer = Timer.scheduledTimer(withTimeInterval: 1.25, repeats: false) { [weak self] _ in
+                Task { @MainActor in self?.flushLegacy() }
+            }
         }
     }
 

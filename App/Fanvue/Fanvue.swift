@@ -37,7 +37,7 @@ final class FanvueLogin {
     }
 }
 
-// MARK: - Post scheduler (same flow as the old Fanvue app: one post a day at the same time)
+// MARK: - Post scheduler (one post a day at the same time)
 
 struct ScheduleItem: Identifiable, Hashable {
     let id = UUID()

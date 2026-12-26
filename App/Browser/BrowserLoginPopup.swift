@@ -96,3 +96,112 @@ private struct LoginPopupCard: View {
         .shadow(radius: 6, y: 3)
     }
 }
+
+/// Anchored popup offering recent one-time verification codes detected in Frequency Mail.
+/// Clicking a code fills either a single OTP input or a split digit row, with a fallback row
+/// to hand off to macOS Messages / Apple Mail AutoFill (`SystemAutoFill`).
+struct BrowserOTPPopup: View {
+    let offer: BrowserOTPOffer
+    let scale: CGFloat
+    let choose: (MailOTPCandidate) -> Void
+    let useSystem: (() -> Void)?
+
+    var body: some View {
+        GeometryReader { geo in
+            let boxes = offer.fields
+            if let anchor = AutoFillLogic.union(boxes.map { (x: $0.x, y: $0.y, width: $0.width, height: $0.height) }) {
+                let rowCount = offer.candidates.count + (useSystem != nil ? 1 : 0)
+                let base = BrowserSitePolicy.loginPopupFrame(
+                    containerWidth: geo.size.width, containerHeight: geo.size.height,
+                    fieldX: anchor.x * scale, fieldY: anchor.y * scale,
+                    fieldWidth: anchor.width * scale, fieldHeight: anchor.height * scale,
+                    loginCount: max(1, rowCount))
+                // Add room for the OTP card header so 1 candidate never feels cramped, clamped to container bounds.
+                let maxHeight = max(40, geo.size.height - 16)
+                let height = min(max(base.height, min(300, base.height + 24)), maxHeight)
+                let y = max(8, min(base.y, max(8, geo.size.height - height - 8)))
+                let rect = CGRect(x: base.x, y: y, width: base.width, height: height)
+                OTPPopupCard(candidates: offer.candidates, choose: choose, useSystem: useSystem)
+                    .frame(width: rect.width, height: rect.height)
+                    .offset(x: rect.minX, y: rect.minY)
+                    .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+                    .contentShape(LoginCardShape(rect: rect))
+            }
+        }
+    }
+}
+
+private struct OTPPopupCard: View {
+    let candidates: [MailOTPCandidate]
+    let choose: (MailOTPCandidate) -> Void
+    let useSystem: (() -> Void)?
+
+    private func localizedAge(_ tsMS: Int64, nowMS: Int64) -> String {
+        let lang = AppLanguageManager.shared
+        guard let minutes = MailOTPLogic.relativeAgeMinutes(tsMS: tsMS, nowMS: nowMS) else {
+            return lang.tr("Just now")
+        }
+        return String(format: lang.tr("%dm ago"), minutes)
+    }
+
+    var body: some View {
+        let lang = AppLanguageManager.shared
+        let nowMS = Int64(Date().timeIntervalSince1970 * 1000)
+        VStack(alignment: .leading, spacing: 4) {
+            Text(lang.tr("Codes from Frequency Mail"))
+                .font(.app(11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            ScrollView {
+                VStack(spacing: 2) {
+                    ForEach(candidates) { item in
+                        let sender = item.senderLabel == "Frequency Mail" ? lang.tr("Frequency Mail") : item.senderLabel
+                        Button { choose(item) } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "envelope.badge.shield.half.filled")
+                                    .foregroundStyle(Color.accentColor)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(item.formattedCode)
+                                        .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
+                                        .lineLimit(1)
+                                    Text("\(sender) · \(localizedAge(item.tsMS, nowMS: nowMS))")
+                                        .font(.app(10))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(String(format: lang.tr("Fill code %@ from %@"), item.code, sender))
+                        .padding(.vertical, 5).padding(.horizontal, 6)
+                    }
+                    if let useSystem {
+                        Button(action: useSystem) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "message")
+                                    .foregroundStyle(.secondary)
+                                Text(lang.tr("Messages / Apple Mail…"))
+                                    .font(.app(12.5))
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(lang.tr("Use Messages or Apple Mail AutoFill"))
+                        .padding(.vertical, 5).padding(.horizontal, 6)
+                    }
+                }
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(RoundedRectangle(cornerRadius: 10).fill(.regularMaterial))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(.separator, lineWidth: 1))
+        .shadow(radius: 6, y: 3)
+    }
+}

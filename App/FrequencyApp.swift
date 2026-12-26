@@ -5,11 +5,13 @@ import SwiftUI
 struct FrequencyApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     @State private var model = AppModel.shared
+    @State private var languageManager = AppLanguageManager.shared
 
     var body: some Scene {
         Window("Frequency", id: "main") {
             RootView()
                 .environment(model)
+                .environment(\.locale, languageManager.locale)
                 .frame(minWidth: 820, minHeight: 520)
         }
         .defaultSize(width: 1180, height: 760)
@@ -25,13 +27,16 @@ struct FrequencyApp: App {
         Window("Frequency Tab", id: "tab-popout") {
             PopoutView()
                 .environment(model)
+                .environment(\.locale, languageManager.locale)
                 .frame(minWidth: 720, minHeight: 500)
         }
         .defaultSize(width: 1020, height: 720)
         .handlesExternalEvents(matching: [])
 
         MenuBarExtra {
-            MenuBarView().environment(model)
+            MenuBarView()
+                .environment(model)
+                .environment(\.locale, languageManager.locale)
         } label: {
             Image(systemName: model.unreadTotal > 0 ? "bubble.left.and.bubble.right.fill" : "bubble.left.and.bubble.right")
         }
@@ -56,14 +61,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let args = CommandLine.arguments
         if AppHome.isTestApp(AppHome.bundleID),
            args.contains("--check-studio-mode") || args.contains("--check-snooper") || args.contains("--capture-visuals") || args.contains("--check-all-features")
-            || args.contains("--check-autofill-dismiss") || args.contains("--check-paste") || args.contains("--check-send-files") || args.contains("--check-chat-bottom") || args.contains("--check-ai-drafts") || args.contains("--check-youtube-defaults")
+            || args.contains("--check-autofill-dismiss") || args.contains("--check-paste") || args.contains("--check-send-files") || args.contains("--check-chat-bottom") || args.contains("--check-chat-open") || args.contains("--check-box-top") || args.contains("--check-ai-drafts") || args.contains("--check-youtube-defaults")
             || args.contains("--check-link-open") || args.contains("--check-tab-drag") || args.contains("--check-shrink") || args.contains("--check-clean")
             || args.contains("--check-agent-tasks") || args.contains("--check-popup") || args.contains("--check-video-play") || args.contains("--check-real-video") || args.contains("--check-vpn-isolation")
             || args.contains("--check-update") || args.contains("--check-update-refuse") || args.contains("--check-update-after") || args.contains("--check-update-quit")
             || args.contains("--check-restart") || args.contains("--check-restart-after") || args.contains("--check-quiet-build")
-            || args.contains("--check-sounds") || args.contains("--check-notifications") {
+            || args.contains("--check-sounds") || args.contains("--check-notifications") || args.contains("--check-chrome-import") {
             NSApp.setActivationPolicy(.accessory)
         }
+        PracticeChats.beforeEngine()
         AppModel.shared.startEngine()
     }
 
@@ -119,6 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             for _ in 0..<max(1, count) { _ = BrowserModel.shared.newTab() }
             AppLog.write("check tabs: opened \(count) blank pages")
         }
+        PracticeChats.start()
         ComposerCheck.runIfAsked()
         BrowserClickCheck.runIfAsked()
         StreamChromeCheck.runIfAsked()
@@ -142,6 +149,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         SendFilesCheck.runIfAsked()
         PhotoBubbleCheck.runIfAsked()
         ChatBottomCheck.runIfAsked()
+        ChatOpenCheck.runIfAsked()
+        BoxTopCheck.runIfAsked()
+        ChromeImportCheck.runIfAsked()
         YouTubeDefaultsCheck.runIfAsked()
         LinkOpenCheck.runIfAsked()
         ShrinkCheck.runIfAsked()
@@ -309,6 +319,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSEvent.removeMonitor(monitor)
             shortcutKeyMonitor = nil
         }
+        PracticeChats.stop()
         AppModel.shared.stop()
         AppLog.flush()
     }
@@ -328,6 +339,8 @@ struct FrequencyCommands: Commands {
         CommandGroup(before: .toolbar) {
             Button("Move All Tabs to Sidebar") { model.moveAllTabs(to: .sidebar) }
             Button("Move All Tabs to Top Bar") { model.moveAllTabs(to: .top) }
+            Button(MessageBoxPlace.shared.moveTitle) { MessageBoxPlace.shared.set(!MessageBoxPlace.shared.atTop, via: "menu") }
+                .keyboardShortcut("b", modifiers: [.command, .option])
             Divider()
             Button("Larger Page Text") { model.pageTextZoom(+1) }.keyboardShortcut("=", modifiers: .command)
             Button("Smaller Page Text") { model.pageTextZoom(-1) }.keyboardShortcut("-", modifiers: .command)

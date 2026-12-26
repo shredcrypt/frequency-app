@@ -30,75 +30,36 @@ struct ComposerView: View {
 
     private var files: [URL] { model.pendingFiles[chat.id] ?? [] }
 
+    private var atTop: Bool { MessageBoxPlace.shared.atTop }
+    /// The icons line up with the first line of text at the top, and with the last one at the bottom, so they
+    /// don't move while a long text grows the box.
+    private var iconEdge: Edge.Set { atTop ? .top : .bottom }
+    private var studioActive: Bool { StudioMode.shared.isActive }
+    private var slashMode: Bool { studioActive && text.hasPrefix("/") }
+
     var body: some View {
-        let studioActive = StudioMode.shared.isActive
-        let slashMode = studioActive && text.hasPrefix("/")
+        // The box itself stays put in both places: what belongs to it (an AI draft, the message you reply to,
+        // attached files) opens towards the messages, nearest first.
         VStack(spacing: 6) {
-            AIDraftBar(chat: chat, inBox: aiFilled != nil && text == aiFilled, clear: {
-                text = ""; aiFilled = nil; usedSnippet = false; userEdited = true
-            }) { t in
-                // Your own words, if the AI's draft goes over them, can be put back.
-                let mine = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !mine.isEmpty, text != aiFilled { replacedText = text }
-                text = t; aiFilled = t; usedSnippet = false; userEdited = true; focused = true
-            }
-            if let mine = replacedText, text == aiFilled {
-                HStack(spacing: 8) {
-                    Text("Your text: \u{201C}\(mine)\u{201D}").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                    Spacer(minLength: 4)
-                    Button("Put it back") { text = mine; aiFilled = nil; replacedText = nil; userEdited = true; focused = true }
-                        .controlSize(.small).fixedSize()
-                }
-                .padding(.horizontal, 14)
-            }
-            if let w = ai.outdated[chat.id]?.warning, aiFilled != nil, text != aiFilled, !text.isEmpty {
-                // You changed the AI's draft, and then they wrote: your text stays, like in the pop-up.
-                Label(w, systemImage: "exclamationmark.triangle").font(.caption2).foregroundStyle(.orange)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14)
-            }
-            if studioActive && (showSnippets || slashMode) {
-                StudioSnippetsBar(query: slashMode ? String(text.dropFirst()) : "") { snippet in
-                    insertSnippet(snippet)
-                }
-            }
-            if let r = model.replyingTo[chat.id] {
-                HStack(spacing: 8) {
-                    Image(systemName: "arrowshape.turn.up.left.fill").foregroundStyle(Networks.color(chat.network))
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("Replying to " + (r.isFromMe ? "yourself" : (r.senderName.isEmpty ? chat.title : r.senderName))).font(.app(11, weight: .semibold))
-                        Text(r.body.isEmpty ? "Attachment" : r.body).font(.app(11)).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                    Spacer()
-                    Button { model.replyingTo[chat.id] = nil } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }.buttonStyle(.plain)
-                }
-                .padding(.horizontal, 14)
-            }
-            if !files.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(alignment: .top, spacing: 10) {
-                        ForEach(files, id: \.self) { f in PendingFileTile(url: f, shrink: { ShrinkWindow.show([f], chat: chat.id) }) { model.removePending(f, chat: chat.id) } }
-                    }
-                    .padding(.horizontal, 10)
-                }
-            }
-            HStack(alignment: .bottom, spacing: 6) {
+            if !atTop { aiDraft; aiReplaced; aiOutdated; snippets; replying; attached }
+            HStack(alignment: atTop ? .top : .bottom, spacing: 6) {
                 Button { pick() } label: {
                     Image(systemName: "paperclip").font(.app(16)).foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain).fixedSize().padding(.bottom, 7).help("Attach files or photos (or drag them in, or paste)")
+                .buttonStyle(.plain).fixedSize().padding(iconEdge, 7).help("Attach files or photos (or drag them in, or paste)")
                 if chat.network == "fanvue" {
                     Button { showVault = true } label: { Image(systemName: "photo.stack").font(.app(15)).foregroundStyle(.secondary) }
-                        .buttonStyle(.plain).fixedSize().padding(.bottom, 7).help("Send from your Fanvue vault (free or locked with a price)")
+                        .buttonStyle(.plain).fixedSize().padding(iconEdge, 7).help("Send from your Fanvue vault (free or locked with a price)")
                         .sheet(isPresented: $showVault) { VaultPicker(chat: chat, text: $text).environment(model) }
                     Button { showTemplates = true } label: { Image(systemName: "text.bubble").font(.app(15)).foregroundStyle(.secondary) }
-                        .buttonStyle(.plain).fixedSize().padding(.bottom, 7).help("Your saved replies from Fanvue")
-                        .popover(isPresented: $showTemplates, arrowEdge: .top) {
+                        .buttonStyle(.plain).fixedSize().padding(iconEdge, 7).help("Your saved replies from Fanvue")
+                        .popover(isPresented: $showTemplates, arrowEdge: atTop ? .bottom : .top) {
                             FanvueTemplatesPicker(chat: chat, text: $text).environment(model)
                         }
                 }
                 if chat.kind != "mail_thread" {
                     Button {
-                        if ai.hasKey { ai.regenerate(chat.id) } else { SettingsWindow.show(tab: "AI") }
+                        if ai.hasKey || PracticeChats.isMine(chat.id) { ai.regenerate(chat.id) } else { SettingsWindow.show(tab: "AI") }
                     } label: {
                         if ai.working.contains(chat.id) {
                             ProgressView().controlSize(.mini).frame(width: 16, height: 16)
@@ -106,9 +67,9 @@ struct ComposerView: View {
                             Image(systemName: "sparkles").font(.app(15)).foregroundStyle(.purple)
                         }
                     }
-                    .buttonStyle(.plain).fixedSize().padding(.bottom, 7)
+                    .buttonStyle(.plain).fixedSize().padding(iconEdge, 7)
                     .disabled(ai.working.contains(chat.id) || (ai.hasKey && ai.failureWaits(chat.id))) // (the reason shown holds until its time)
-                    .help(ai.hasKey ? "Draft a reply with AI (never sent automatically)" : "Add your OpenRouter key in Settings → AI")
+                    .help(ai.hasKey || PracticeChats.isMine(chat.id) ? "Draft a reply with AI (never sent automatically)" : "Add your OpenRouter key in Settings → AI")
                 }
                 do {
                     Button { showGIF = true } label: {
@@ -121,8 +82,8 @@ struct ComposerView: View {
                             .overlay(RoundedRectangle(cornerRadius: 3).stroke(.secondary, lineWidth: 1.2))
                             .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.plain).fixedSize().padding(.bottom, 9).help("Search GIFs")
-                    .popover(isPresented: $showGIF) {
+                    .buttonStyle(.plain).fixedSize().padding(iconEdge, 9).help("Search GIFs")
+                    .popover(isPresented: $showGIF, arrowEdge: atTop ? .bottom : .top) {
                         GIFPicker(chatID: chat.id, isPresented: $showGIF) {
                             Task { try? await Task.sleep(for: .milliseconds(150)); focused = true }
                         }.environment(model)
@@ -134,9 +95,9 @@ struct ComposerView: View {
                             .font(.app(14))
                             .foregroundStyle((showSnippets || slashMode) ? Networks.color(chat.network) : .secondary)
                     }
-                    .buttonStyle(.plain).fixedSize().padding(.bottom, 8).help("Quick snippets (or type / to filter)")
+                    .buttonStyle(.plain).fixedSize().padding(iconEdge, 8).help("Quick snippets (or type / to filter)")
                 }
-                TextField(files.isEmpty ? messagePlaceholder : "Add a caption…", text: $text, axis: .vertical)
+                TextField(files.isEmpty ? messagePlaceholder : AppLanguageManager.shared.tr("Add a caption…"), text: $text, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(.app(13))
                     .lineLimit(1...8)
@@ -188,6 +149,7 @@ struct ComposerView: View {
                 .fixedSize()
                 .layoutPriority(2)
             }
+            if atTop { attached; replying; snippets; aiOutdated; aiReplaced; aiDraft }
         }
         .padding(10)
         // Opening a chat or tapping Reply puts the cursor in the primary box. Done a beat later: the click that
@@ -251,6 +213,71 @@ struct ComposerView: View {
             guard userEdited else { return }
             let keep = text == aiFilled ? "" : text // an untouched AI draft isn't your draft
             if keep != chat.draft { model.saveDraft(chat.id, keep) }
+        }
+    }
+
+    @ViewBuilder private var aiDraft: some View {
+        AIDraftBar(chat: chat, inBox: aiFilled != nil && text == aiFilled, clear: {
+            text = ""; aiFilled = nil; usedSnippet = false; userEdited = true
+        }) { t in
+            // Your own words, if the AI's draft goes over them, can be put back.
+            let mine = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !mine.isEmpty, text != aiFilled { replacedText = text }
+            text = t; aiFilled = t; usedSnippet = false; userEdited = true; focused = true
+        }
+    }
+
+    @ViewBuilder private var aiReplaced: some View {
+        if let mine = replacedText, text == aiFilled {
+            HStack(spacing: 8) {
+                Text("Your text: \u{201C}\(mine)\u{201D}").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength: 4)
+                Button("Put it back") { text = mine; aiFilled = nil; replacedText = nil; userEdited = true; focused = true }
+                    .controlSize(.small).fixedSize()
+            }
+            .padding(.horizontal, 14)
+        }
+    }
+
+    @ViewBuilder private var aiOutdated: some View {
+        if let w = ai.outdated[chat.id]?.warning, aiFilled != nil, text != aiFilled, !text.isEmpty {
+            // You changed the AI's draft, and then they wrote: your text stays, like in the pop-up.
+            Label(w, systemImage: "exclamationmark.triangle").font(.caption2).foregroundStyle(.orange)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 14)
+        }
+    }
+
+    @ViewBuilder private var snippets: some View {
+        if studioActive && (showSnippets || slashMode) {
+            StudioSnippetsBar(query: slashMode ? String(text.dropFirst()) : "") { snippet in
+                insertSnippet(snippet)
+            }
+        }
+    }
+
+    @ViewBuilder private var replying: some View {
+        if let r = model.replyingTo[chat.id] {
+            HStack(spacing: 8) {
+                Image(systemName: "arrowshape.turn.up.left.fill").foregroundStyle(Networks.color(chat.network))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(String(format: AppLanguageManager.shared.tr("Replying to %@"), r.isFromMe ? AppLanguageManager.shared.tr("yourself") : (r.senderName.isEmpty ? chat.title : r.senderName))).font(.app(11, weight: .semibold))
+                    Text(r.body.isEmpty ? "Attachment" : r.body).font(.app(11)).foregroundStyle(.secondary).lineLimit(1)
+                }
+                Spacer()
+                Button { model.replyingTo[chat.id] = nil } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }.buttonStyle(.plain)
+            }
+            .padding(.horizontal, 14)
+        }
+    }
+
+    @ViewBuilder private var attached: some View {
+        if !files.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(alignment: .top, spacing: 10) {
+                    ForEach(files, id: \.self) { f in PendingFileTile(url: f, shrink: { ShrinkWindow.show([f], chat: chat.id) }) { model.removePending(f, chat: chat.id) } }
+                }
+                .padding(.horizontal, 10)
+            }
         }
     }
 

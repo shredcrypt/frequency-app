@@ -77,7 +77,7 @@ func TestPromptEndsWithTheirTurn(t *testing.T) {
 }
 
 func TestCleanDraftStripsTranscriptFormat(t *testing.T) {
-	in := Input{Conversation: "Andrea", History: []Msg{{Text: "hi"}}}
+	in := Input{Conversation: "Nora", History: []Msg{{Text: "hi"}}}
 	for raw, want := range map[string]string{
 		"[Sat 19 Dec, 08:16] Me: oh no not again": "oh no not again",
 		"Me: haha same":                 "haha same",
@@ -86,9 +86,9 @@ func TestCleanDraftStripsTranscriptFormat(t *testing.T) {
 		"(Sat 19 Dec, 08:16) Me: ok":    "ok",
 		"\"oh no not again\"":           "oh no not again",
 		"Reply: sounds good":            "sounds good",
-		"haha true\nAndrea: right??":    "haha true",
+		"haha true\nNora: right??":    "haha true",
 		"Me: first one\nMe: second one": "first one",
-		"[Sat 19 Dec, 08:16] Me: oh no\n[Sat 19 Dec, 08:17] Andrea: what": "oh no",
+		"[Sat 19 Dec, 08:16] Me: oh no\n[Sat 19 Dec, 08:17] Nora: what": "oh no",
 		"(today was wild) lol": "(today was wild) lol",
 		"<3 love that":         "<3 love that",
 		"10:30 works for me":   "10:30 works for me",

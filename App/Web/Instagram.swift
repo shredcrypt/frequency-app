@@ -1366,14 +1366,18 @@ struct InstagramSidebarSection: View {
                 let selected = model.filter == .instagram(p.id)
                 Button { model.filter = .instagram(p.id) } label: {
                     HStack(spacing: 8) {
-                        NetworkBadge(network: p.site, size: 16)
-                        Text(p.name).font(.app(13)).lineLimit(1)
-                        if p.space == "work" { Image(systemName: "briefcase.fill").font(.app(9)).foregroundStyle(selected ? .white : .secondary).help("Work") }
+                        NetworkBadge(network: p.site, size: 16).fixedSize()
+                        Text(p.name).font(.app(13)).lineLimit(1).truncationMode(.tail).frame(minWidth: 0, alignment: .leading)
+                        if p.space == "work" { Image(systemName: "briefcase.fill").font(.app(9)).foregroundStyle(selected ? .white : .secondary).fixedSize().help("Work") }
                         Spacer(minLength: 4)
                         if model.workMode && p.space != "work" { EmptyView() }
-                        else if !ig.isLive(p.id) { Image(systemName: "moon.zzz.fill").font(.app(10)).foregroundStyle(selected ? .white : .secondary) }
-                        else if let n = ig.unread[p.id], n > 0 { Text("\(n)").font(.app(11, weight: .medium)).foregroundStyle(selected ? .white : .secondary) }
+                        else if !ig.isLive(p.id) { Image(systemName: "moon.zzz.fill").font(.app(10)).foregroundStyle(selected ? .white : .secondary).fixedSize() }
+                        else if let n = ig.unread[p.id], n > 0 {
+                            Text("\(n)").font(.app(11, weight: .medium)).monospacedDigit().lineLimit(1).fixedSize().layoutPriority(1)
+                                .foregroundStyle(selected ? .white : .secondary)
+                        }
                     }
+                    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                     .foregroundStyle(selected ? .white : .primary)
                     .padding(.horizontal, CGFloat(10).z).padding(.vertical, CGFloat(6).z)
                     .background(selected ? Color.accentColor : .clear, in: RoundedRectangle(cornerRadius: 7))

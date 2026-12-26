@@ -133,7 +133,7 @@ extension Database {
                 mutedUntil: r.int(13), lowPriority: r.bool(14), space: r.string(15), draft: r.string(16), avatarPath: r.optString(17))
     }
 
-    func chats(filter: InboxFilter, limit: Int = 400) -> [ChatRow] {
+    func chats(filter: InboxFilter, mailCategory: MailCategory = .all, limit: Int = 400) -> [ChatRow] {
         guard filter.isChatFilter else { return [] }
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         var whereSQL = "a.enabled = 1 AND c.last_ts > 0 AND c.snooze_until <= ?"
@@ -141,6 +141,7 @@ extension Database {
         // Chat views leave email out (it has its own Mail view); Work shows both.
         let noMail = " AND c.kind != 'mail_thread'"
         let normal = " AND +c.low_priority = 0" // low-priority chats live in their own section; unary + preserves pinned-first index ordering
+        var applyMailCategory = false
         switch filter {
         case .all: whereSQL += " AND c.archived = 0" + noMail + normal
         case .lowPriority: whereSQL += " AND c.archived = 0 AND +c.low_priority = 1"
@@ -153,11 +154,16 @@ extension Database {
                 noteLegacyMailFallbackIfNeeded()
                 whereSQL += " AND c.archived = 1 AND (c.kind != 'mail_thread' OR NOT " + Self.hasAnyLabel(["SPAM", "TRASH"]) + ")"
             }
-        case .mail: whereSQL += " AND c.archived = 0 AND c.kind = 'mail_thread'"
+        case .mail:
+            whereSQL += " AND c.archived = 0 AND c.kind = 'mail_thread'"
+            applyMailCategory = true
         case .work: whereSQL += " AND c.archived = 0 AND COALESCE(c.space_override, a.space) = 'work'" + normal
         case .personal: whereSQL += " AND c.archived = 0 AND COALESCE(c.space_override, a.space) = 'personal'" + noMail + normal
         case .network(let n): whereSQL += " AND c.archived = 0 AND a.network = ?"; args.append(n)
-        case .account(let id): whereSQL += " AND c.archived = 0 AND c.account_id = ?"; args.append(id)
+        case .account(let id):
+            whereSQL += " AND c.archived = 0 AND c.account_id = ?"
+            args.append(id)
+            applyMailCategory = true
         case .mailbox(let acct, let folder):
             whereSQL += " AND c.kind = 'mail_thread'"
             if let acct { whereSQL += " AND c.account_id = ?"; args.append(acct) }
@@ -174,7 +180,11 @@ extension Database {
                 if !hasMailFlags, Self.mailFlagBit(for: folder) != nil { noteLegacyMailFallbackIfNeeded() }
                 whereSQL += " AND " + Self.hasLabel(folder)
             }
+            if folder == "INBOX" { applyMailCategory = true }
         case .instagram, .webPage(_), .youtube, .stream, .history: return []
+        }
+        if applyMailCategory, let catSQL = MailCategory.sqlCondition(for: mailCategory) {
+            whereSQL += " AND (c.kind != 'mail_thread' OR \(catSQL))"
         }
         args.append(limit)
         let sql = """
@@ -380,6 +390,42 @@ extension Database {
         """
         let id = accountID ?? 0
         return Int((try? query(sql, [id, id]) { $0.int(0) })?.first ?? 0)
+    }
+
+    /// Recent incoming non-spam/trash/draft emails for one-click browser OTP autofill.
+    /// Drafts are excluded both by `m.is_from_me = 0` (Gmail connector marks DRAFT/SENT as fromMe)
+    /// and by `mm.labels NOT LIKE '%"DRAFT"%'`, while allowing `mm.labels IS NULL` for IMAP mail.
+    func recentMailOTPSources(sinceMS: Int64, limit: Int = 25) -> [MailOTPSource] {
+        let spamExclusion: String
+        let msgLabelExclusion = "AND (mm.labels IS NULL OR (mm.labels NOT LIKE '%\"SPAM\"%' AND mm.labels NOT LIKE '%\"TRASH\"%' AND mm.labels NOT LIKE '%\"DRAFT\"%'))"
+        if hasMailFlags {
+            spamExclusion = "AND (c.mail_flags & \(Self.mailFlagSpamOrTrash)) = 0 \(msgLabelExclusion)"
+        } else {
+            spamExclusion = msgLabelExclusion
+        }
+        let sql = """
+        SELECT m.id,
+               COALESCE(NULLIF(mm.from_addr, ''), m.sender_name, ''),
+               COALESCE(NULLIF(mm.subject, ''), c.title, ''),
+               SUBSTR(COALESCE(m.body, ''), 1, 200000),
+               m.ts
+        FROM messages m
+        JOIN chats c ON c.id = m.chat_id
+        JOIN accounts a ON a.id = c.account_id
+        LEFT JOIN mail_meta mm ON mm.message_id = m.id
+        WHERE a.enabled = 1
+          AND c.kind = 'mail_thread'
+          AND m.kind = 'email'
+          AND m.is_from_me = 0
+          AND m.deleted = 0
+          AND m.ts >= ?
+          \(spamExclusion)
+        ORDER BY m.ts DESC
+        LIMIT ?
+        """
+        return queryLogged("recentMailOTPSources", sql, [sinceMS, limit]) { r in
+            MailOTPSource(messageID: r.int(0), sender: r.string(1), subject: r.string(2), body: r.string(3), tsMS: r.int(4))
+        }
     }
 }
 

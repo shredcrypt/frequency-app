@@ -33,6 +33,7 @@ struct SettingsView: View {
                     case "Browser": BrowserSettings()
                     case "Notifications": NotificationSettings()
                     case "AI": AISettings()
+                    case "AI on Websites": AgentSettings()
                     case "Fanvue": FanvueSettings()
                     case "iPhone": PhoneSettings()
                     case "Safety": SafetySettings()
@@ -66,7 +67,7 @@ struct SettingsView: View {
                         let items = SettingsSearch.sections.filter { StudioSectionMeta.info(for: $0).group == group }
                         if !items.isEmpty {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(group.uppercased())
+                                Text(AppLanguageManager.shared.tr(group).uppercased())
                                     .font(.system(size: 10.5, weight: .semibold))
                                     .tracking(0.6)
                                     .foregroundStyle(.secondary)
@@ -147,7 +148,7 @@ struct SettingsView: View {
                 .textFieldStyle(.plain)
                 .focused($searchFocused)
                 .onExitCommand { query = "" }
-                .onSubmit { if let first = SettingsSearch.matches(query).first { open(first) } }
+                .onSubmit { if let first = SettingsSearch.matches(query, translate: { AppLanguageManager.shared.tr($0) }).first { open(first) } }
             if !query.isEmpty {
                 Button { query = "" } label: {
                     Image(systemName: "xmark.circle.fill")
@@ -187,7 +188,7 @@ private struct SettingsFeaturedRow: View {
             HStack(spacing: 9) {
                 StudioIconBadge(symbol: meta.symbol, gradient: meta.gradient, size: 26, cornerRadius: 6.5)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text(meta.section)
+                    Text(AppLanguageManager.shared.tr(meta.section))
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
@@ -212,7 +213,7 @@ private struct SettingsFeaturedRow: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .accessibilityLabel("Studio Mode")
+        .accessibilityLabel(AppLanguageManager.shared.tr("Studio Mode"))
     }
 }
 
@@ -226,7 +227,7 @@ private struct SettingsSidebarRow: View {
         Button(action: action) {
             HStack(spacing: 9) {
                 StudioIconBadge(symbol: meta.symbol, gradient: meta.gradient, size: 22, cornerRadius: 5.5)
-                Text(meta.section)
+                Text(AppLanguageManager.shared.tr(meta.section))
                     .font(.system(size: 13, weight: selected ? .semibold : .regular))
                     .foregroundStyle(selected ? Color.primary : Color.primary.opacity(0.88))
                     .lineLimit(1)
@@ -421,9 +422,10 @@ struct SettingsSearchResults: View {
     let open: (SettingsEntry) -> Void
 
     var body: some View {
-        let results = SettingsSearch.matches(query)
+        let lang = AppLanguageManager.shared
+        let results = SettingsSearch.matches(query, translate: { lang.tr($0) })
         if results.isEmpty {
-            Text(SettingsSearch.noMatchLine(query))
+            Text(String(format: lang.tr("No settings match “%@”."), query.trimmingCharacters(in: .whitespacesAndNewlines)))
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
@@ -431,21 +433,26 @@ struct SettingsSearchResults: View {
                 Section {
                     ForEach(results) { e in
                         let meta = StudioSectionMeta.info(for: e.section)
+                        let titleText = lang.tr(e.title)
+                        let helpText = e.help.isEmpty ? "" : lang.tr(e.help)
+                        let placeText = (e.group.isEmpty || e.group == e.section)
+                            ? lang.tr(e.section)
+                            : "\(lang.tr(e.section)) › \(lang.tr(e.group))"
                         Button { open(e) } label: {
                             HStack(alignment: .center, spacing: 10) {
                                 StudioIconBadge(symbol: meta.symbol, gradient: meta.gradient, size: 24, cornerRadius: 6)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(e.title)
+                                    Text(titleText)
                                         .font(.system(size: 13, weight: .medium))
-                                    if !e.help.isEmpty {
-                                        Text(e.help)
+                                    if !helpText.isEmpty {
+                                        Text(helpText)
                                             .font(.system(size: 11.5))
                                             .foregroundStyle(.secondary)
                                             .fixedSize(horizontal: false, vertical: true)
                                     }
                                 }
                                 Spacer(minLength: 12)
-                                Text(e.place)
+                                Text(placeText)
                                     .font(.system(size: 10.5, weight: .medium))
                                     .foregroundStyle(.secondary)
                                     .padding(.horizontal, 8)
@@ -459,10 +466,10 @@ struct SettingsSearchResults: View {
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("\(e.title), in \(e.place)")
+                        .accessibilityLabel("\(titleText), \(placeText)")
                     }
                 } header: {
-                    Text(results.count == 1 ? "1 setting" : "\(results.count) settings")
+                    Text(results.count == 1 ? lang.tr("1 setting") : String(format: lang.tr("%d settings"), results.count))
                 }
             }
             .formStyle(.grouped)
@@ -501,9 +508,10 @@ struct SettingToggle: View {
     init(_ entry: SettingsEntry, isOn: Binding<Bool>) { self.entry = entry; _isOn = isOn }
 
     var body: some View {
+        let lang = AppLanguageManager.shared
         Toggle(isOn: $isOn) {
-            Text(entry.title)
-            if !entry.help.isEmpty { Text(entry.help) }
+            Text(lang.tr(entry.title))
+            if !entry.help.isEmpty { Text(lang.tr(entry.help)) }
         }
     }
 }
@@ -512,7 +520,7 @@ struct SettingToggle: View {
 struct SettingsHeader: View {
     let entry: SettingsEntry
     init(_ entry: SettingsEntry) { self.entry = entry }
-    var body: some View { Text(entry.group).id(entry.group) }
+    var body: some View { Text(AppLanguageManager.shared.tr(entry.group)).id(entry.group) }
 }
 
 /// Grey help under a control that isn't a switch (a picker, slider or list).
@@ -522,7 +530,7 @@ struct SettingHelp: View {
     init(_ text: String) { self.text = text }
     var body: some View {
         if !text.isEmpty {
-            Text(text).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Text(AppLanguageManager.shared.tr(text)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -745,7 +753,7 @@ struct PrivacySettings: View {
             } header: { SettingsHeader(SettingsIndex.snooper) }
             Section {
                 SettingToggle(SettingsIndex.lock, isOn: $lockEnabled)
-                Picker(SettingsIndex.lockAfter.title, selection: $lockIdle) {
+                Picker(AppLanguageManager.shared.tr(SettingsIndex.lockAfter.title), selection: $lockIdle) {
                     Text("5 minutes").tag(5); Text("15 minutes").tag(15); Text("1 hour").tag(60); Text("4 hours").tag(240)
                 }.disabled(!lockEnabled)
             } header: { SettingsHeader(SettingsIndex.lock) }
@@ -783,6 +791,7 @@ struct BrowserSettings: View {
     @AppStorage("yt.showQueue") private var ytQueue = true
     @AppStorage("yt.showComments") private var ytComments = false
     @State private var browser = BrowserModel.shared
+    @State private var favorites = BrowserFavorites.shared
     @State private var linksAreDefault = BrowserDefault.isDefault
     @State private var defaultLinkMessage = ""
     @State private var savedPasswords: [BrowserPassword] = []
@@ -796,12 +805,34 @@ struct BrowserSettings: View {
                 StudioSectionHeader(section: "Browser")
             }
             Section {
+                HStack(spacing: 8) {
+                    Button {
+                        Task { await ChromeImport.importFavorites() }
+                    } label: {
+                        Label(AppLanguageManager.shared.tr("Import Chrome Bookmarks…"), systemImage: "square.and.arrow.down")
+                    }
+                    Button {
+                        Task { await SafariImport.importFavorites() }
+                    } label: {
+                        Label(AppLanguageManager.shared.tr("Import Safari Bookmarks…"), systemImage: "safari")
+                    }
+                }
+                if let msg = favorites.message, !msg.isEmpty {
+                    Text(msg)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } header: { SettingsHeader(SettingsIndex.importBookmarks) } footer: {
+                SettingHelp(SettingsIndex.importBookmarks)
+            }
+            Section {
                 SettingToggle(SettingsIndex.blockAds, isOn: $browser.blockAds)
                 if linksAreDefault {
                     LabeledContent("Default browser", value: "Frequency")
                 } else {
                     LabeledContent {
-                        Button(SettingsIndex.defaultBrowser.title) {
+                        Button(AppLanguageManager.shared.tr(SettingsIndex.defaultBrowser.title)) {
                             defaultLinkMessage = ""
                             BrowserDefault.becomeDefault { worked in
                                 linksAreDefault = BrowserDefault.isDefault
@@ -841,7 +872,7 @@ struct BrowserSettings: View {
                             .buttonStyle(.borderless)
                     }
                 }
-                Button(SettingsIndex.addPassword.title) { showAddPassword = true }
+                Button(AppLanguageManager.shared.tr(SettingsIndex.addPassword.title)) { showAddPassword = true }
                 Divider()
                 ForEach(browser.neverSaveHosts, id: \.self) { host in
                     HStack(spacing: 8) {
@@ -895,7 +926,7 @@ struct BrowserSettings: View {
                 SettingToggle(SettingsIndex.ytTracking, isOn: $ytTracking)
                 SettingToggle(SettingsIndex.ytH264, isOn: $ytH264)
                 HStack {
-                    Button(SettingsIndex.ytRecommended.title) {
+                    Button(AppLanguageManager.shared.tr(SettingsIndex.ytRecommended.title)) {
                         ytLean = true
                         ytComments = false
                         ytQueue = true
@@ -1054,9 +1085,12 @@ struct ChatSettings: View {
                 StudioSectionHeader(section: "Chat")
             }
             Section {
+                SettingToggle(SettingsIndex.boxAtTop, isOn: Binding(get: { MessageBoxPlace.shared.atTop }, set: { MessageBoxPlace.shared.set($0, via: "settings") }))
+            } header: { SettingsHeader(SettingsIndex.boxAtTop) }
+            Section {
                 if hasKey {
                     HStack {
-                        LabeledContent(SettingsIndex.gif.title, value: "Key saved ✓")
+                        LabeledContent(AppLanguageManager.shared.tr(SettingsIndex.gif.title), value: AppLanguageManager.shared.tr("Key saved ✓"))
                         Button("Remove key", role: .destructive) {
                             Task {
                                 do { try await model.core.call("gif.setKey", ["key": ""]); hasKey = false; status = "Removed" }
@@ -1112,21 +1146,46 @@ struct LayoutSettings: View {
     @AppStorage("browser.stripMode") private var browserStrip = BrowserStripMode.none.rawValue
     @AppStorage(TabWidth.storageKey) private var tabWidthRaw = TabWidth.medium.rawValue
     @State private var flow = FlowMode.shared
+    @State private var languageManager = AppLanguageManager.shared
 
     var body: some View {
         @Bindable var model = model
+        @Bindable var languageManager = languageManager
         SettingsForm(section: "Layout") {
             Section {
                 StudioSectionHeader(section: "Layout")
             }
             Section {
-                Picker(selection: $tabWidthRaw) {
-                    ForEach(TabWidth.allCases) { width in
-                        Text(width.title).tag(width.rawValue)
+                Picker(selection: $languageManager.language) {
+                    ForEach(AppLanguage.allCases) { lang in
+                        Text(lang.pickerTitle).tag(lang)
                     }
                 } label: {
-                    Text(SettingsIndex.tabWidth.title)
-                    Text(SettingsIndex.tabWidth.help)
+                    Text(languageManager.tr(SettingsIndex.language.title))
+                    Text(languageManager.tr(SettingsIndex.language.help))
+                }
+                if languageManager.changedSinceLaunch {
+                    HStack(spacing: 8) {
+                        Text(languageManager.tr("Most screens update immediately. Restart Frequency to update the macOS menu bar."))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        Button(languageManager.tr("Restart Frequency")) {
+                            AppUpdate.shared.restartNow()
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            } header: { SettingsHeader(SettingsIndex.language) }
+            Section {
+                Picker(selection: $tabWidthRaw) {
+                    ForEach(TabWidth.allCases) { width in
+                        Text(languageManager.tr(width.title)).tag(width.rawValue)
+                    }
+                } label: {
+                    Text(languageManager.tr(SettingsIndex.tabWidth.title))
+                    Text(languageManager.tr(SettingsIndex.tabWidth.help))
                 }
                 sizeSlider(SettingsIndex.tabText, value: $model.tabTextScale)
             } header: { SettingsHeader(SettingsIndex.tabWidth) }
@@ -1136,17 +1195,17 @@ struct LayoutSettings: View {
             Section {
                 Picker(selection: $browserStrip) {
                     ForEach(BrowserStripMode.allCases) { mode in
-                        Text(mode.title).tag(mode.rawValue)
+                        Text(languageManager.tr(mode.title)).tag(mode.rawValue)
                     }
                 } label: {
-                    Text(SettingsIndex.pageStrip.title)
-                    Text(SettingsIndex.pageStrip.help)
+                    Text(languageManager.tr(SettingsIndex.pageStrip.title))
+                    Text(languageManager.tr(SettingsIndex.pageStrip.help))
                 }
                 LabeledContent {
                     Text("⌘=  ⌘−  ⌘0").foregroundStyle(.secondary)
                 } label: {
-                    Text(SettingsIndex.pageZoom.title)
-                    Text(SettingsIndex.pageZoom.help)
+                    Text(languageManager.tr(SettingsIndex.pageZoom.title))
+                    Text(languageManager.tr(SettingsIndex.pageZoom.help))
                 }
             } header: { SettingsHeader(SettingsIndex.pageStrip) }
             Section {
@@ -1165,7 +1224,7 @@ struct LayoutSettings: View {
     private func sizeSlider(_ e: SettingsEntry, value: Binding<CGFloat>) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text(e.title)
+                Text(languageManager.tr(e.title))
                 Spacer()
                 Text("\(Int((value.wrappedValue * 100).rounded()))%").font(.caption).foregroundStyle(.secondary).monospacedDigit()
             }
@@ -1331,7 +1390,7 @@ struct NotificationSettings: View {
                         if !on { NotificationSounds.shared.stopCallRingtone() }
                     }
                 SettingToggle(SettingsIndex.hideText, isOn: $hideContent)
-                LabeledContent(SettingsIndex.testNotif.title) {
+                LabeledContent(AppLanguageManager.shared.tr(SettingsIndex.testNotif.title)) {
                     VStack(alignment: .trailing, spacing: 6) {
                         HStack {
                             Button("Test Email") {

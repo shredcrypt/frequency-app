@@ -148,14 +148,96 @@ enum CleanEngine {
                             kCGImagePropertyPNGCopyright as String]
             if textKeys.contains(where: { png[$0] != nil }) { found.insert("text") }
         }
-        func has(_ s: String) -> Bool { data.range(of: Data(s.utf8)) != nil }
-        if has("http://ns.adobe.com/xap/1.0/") || has("<x:xmpmeta") || has("adobe:ns:meta/") { found.insert("XMP") }
-        if has("c2pa") || has("C2PA") || has("jumb") || has("JUMBF") || has("contentcredentials") { found.insert("content credentials") }
-        
-        if has("tEXt") || has("iTXt") || has("zTXt") { found.insert("text") }
-        if has("SynthID") || has("synthid") || has("SYNTHID") { found.insert("SynthID label") }
+        scanByteMarkers(in: data, found: &found)
         let order = ["location", "camera info", "author info", "IPTC", "XMP", "content credentials", "text", "SynthID label"]
         return order.filter { found.contains($0) }
+    }
+
+    private static let xmpMarkers: [[UInt8]] = [
+        Array("http://ns.adobe.com/xap/1.0/".utf8),
+        Array("<x:xmpmeta".utf8),
+        Array("adobe:ns:meta/".utf8),
+    ]
+    private static let c2paMarkers: [[UInt8]] = [
+        Array("c2pa".utf8),
+        Array("C2PA".utf8),
+        Array("jumb".utf8),
+        Array("JUMBF".utf8),
+        Array("contentcredentials".utf8),
+    ]
+    private static let pngTextMarkers: [[UInt8]] = [
+        Array("tEXt".utf8),
+        Array("iTXt".utf8),
+        Array("zTXt".utf8),
+    ]
+    private static let synthIDMarkers: [[UInt8]] = [
+        Array("SynthID".utf8),
+        Array("synthid".utf8),
+        Array("SYNTHID".utf8),
+    ]
+
+    /// Single-pass zero-allocation scan across the raw file bytes for XMP, C2PA, PNG text, and SynthID markers.
+    private static func scanByteMarkers(in data: Data, found: inout Set<String>) {
+        var needXMP = !found.contains("XMP")
+        var needC2PA = !found.contains("content credentials")
+        var needText = !found.contains("text")
+        var needSynth = !found.contains("SynthID label")
+        guard needXMP || needC2PA || needText || needSynth else { return }
+
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            let count = raw.count
+            @inline(__always)
+            func matches(_ pos: Int, _ pattern: [UInt8]) -> Bool {
+                let n = pattern.count
+                guard pos + n <= count else { return false }
+                return pattern.withUnsafeBufferPointer { p in
+                    memcmp(base.advanced(by: pos), p.baseAddress!, n) == 0
+                }
+            }
+            var i = 0
+            while i < count {
+                let b = base[i]
+                switch b {
+                case 0x68, 0x3C, 0x61: // 'h', '<', 'a'
+                    if needXMP {
+                        for m in xmpMarkers where m[0] == b && matches(i, m) {
+                            found.insert("XMP")
+                            needXMP = false
+                            break
+                        }
+                    }
+                case 0x63, 0x43, 0x6A, 0x4A: // 'c', 'C', 'j', 'J'
+                    if needC2PA {
+                        for m in c2paMarkers where m[0] == b && matches(i, m) {
+                            found.insert("content credentials")
+                            needC2PA = false
+                            break
+                        }
+                    }
+                case 0x74, 0x69, 0x7A: // 't', 'i', 'z'
+                    if needText {
+                        for m in pngTextMarkers where m[0] == b && matches(i, m) {
+                            found.insert("text")
+                            needText = false
+                            break
+                        }
+                    }
+                case 0x53, 0x73: // 'S', 's'
+                    if needSynth {
+                        for m in synthIDMarkers where m[0] == b && matches(i, m) {
+                            found.insert("SynthID label")
+                            needSynth = false
+                            break
+                        }
+                    }
+                default:
+                    break
+                }
+                if !needXMP && !needC2PA && !needText && !needSynth { break }
+                i += 1
+            }
+        }
     }
 
     // MARK: making the clean copy
@@ -199,9 +281,9 @@ enum CleanEngine {
         // embedded metadata never carry over. Scrub additionally resamples and adds fine grain.
         let finalCG = try render(decoded, keepAlpha: keepAlpha, scrub: plan.scrub, seed: seed)
 
-        guard let dest = CGImageDestinationCreateWithURL(output as CFURL, type.identifier as CFString, 1, nil) else {
-            throw CleanError.writeFailed("this Mac can't write a \(type.preferredFilenameExtension?.uppercased() ?? "picture") file.")
-        }
+        // Encode, scrub container bytes, and verify fail-closed BEFORE writing to `output` once.
+        // JPEG and PNG encode directly in memory (zero intermediate disk I/O); HEIC requires a file URL
+        // destination in macOS ImageIO, so encode HEIC to a private temp file and clean it up immediately.
         var outProps: [CFString: Any] = [
             kCGImagePropertyOrientation: 1,
             kCGImagePropertyDPIWidth: 72,
@@ -212,25 +294,46 @@ enum CleanEngine {
             outProps[kCGImageDestinationLossyCompressionQuality] = 0.90
         }
         let cameraName: String? = nil
-        // Only the properties we set are written; GPS/IPTC/XMP/profile/thumbnail/camera details from the original are not copied.
-        CGImageDestinationAddImage(dest, finalCG, outProps as CFDictionary)
-        guard CGImageDestinationFinalize(dest) else {
-            throw CleanError.writeFailed("the picture couldn't be written.")
+        let encodedData: Data
+        if type == .heic {
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("freq-clean-\(UUID().uuidString).heic")
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            guard let dest = CGImageDestinationCreateWithURL(tmp as CFURL, type.identifier as CFString, 1, nil) else {
+                throw CleanError.writeFailed("this Mac can't write a HEIC file.")
+            }
+            CGImageDestinationAddImage(dest, finalCG, outProps as CFDictionary)
+            guard CGImageDestinationFinalize(dest) else {
+                throw CleanError.writeFailed("the picture couldn't be written.")
+            }
+            do {
+                encodedData = try Data(contentsOf: tmp)
+            } catch {
+                throw CleanError.writeFailed(error.localizedDescription)
+            }
+        } else {
+            let encoded = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(encoded as CFMutableData, type.identifier as CFString, 1, nil) else {
+                throw CleanError.writeFailed("this Mac can't write a \(type.preferredFilenameExtension?.uppercased() ?? "picture") file.")
+            }
+            // Only the properties we set are written; GPS/IPTC/XMP/profile/thumbnail/camera details from the original are not copied.
+            CGImageDestinationAddImage(dest, finalCG, outProps as CFDictionary)
+            guard CGImageDestinationFinalize(dest) else {
+                throw CleanError.writeFailed("the picture couldn't be written.")
+            }
+            encodedData = encoded as Data
         }
-        // Byte-level scrub and fail-closed verification: remove even the technical EXIF/XMP/IRB
-        // blocks ImageIO adds on its own, then check the container before it reaches Downloads.
+        let bytes: Int64
         do {
-            guard let written = try? Data(contentsOf: output) else { throw CleanForensics.Failure.damaged("couldn't read the new copy") }
-            let clean = try CleanForensics.sanitize(written, kind: kind(for: type))
+            let fileKind = kind(for: type)
+            let clean = try CleanForensics.sanitize(encodedData, kind: fileKind)
+            try CleanForensics.verify(clean, kind: fileKind)
             try clean.write(to: output, options: .atomic)
-            guard let saved = try? Data(contentsOf: output) else { throw CleanForensics.Failure.damaged("couldn't read the new copy") }
-            try CleanForensics.verify(saved, kind: kind(for: type))
             CleanForensics.stripExtendedAttributes(output)
+            bytes = Int64(clean.count)
         } catch {
             try? FileManager.default.removeItem(at: output)
             throw CleanError.writeFailed(error.localizedDescription)
         }
-        let bytes = (try? FileManager.default.attributesOfItem(atPath: output.path)[.size] as? NSNumber)?.int64Value ?? 0
         let name: String
         switch type {
         case .jpeg: name = "JPEG"
@@ -326,17 +429,19 @@ enum CleanEngine {
         if let base = full.data {
             let ptr = base.assumingMemoryBound(to: UInt8.self)
             let count = w * h * 4
+            let channels = keepAlpha ? 4 : 3
             var i = 0
             while i < count {
-                let a = keepAlpha ? Int(ptr[i + 3]) : 255
-                if a == 0 {
+                if keepAlpha && ptr[i + 3] == 0 {
                     ptr[i] = 0; ptr[i + 1] = 0; ptr[i + 2] = 0
                 } else {
-                    for c in 0..<(keepAlpha ? 4 : 3) {
-                        let magnitude = Int(r.next() % 3) + 2
-                        let n = r.next() % 2 == 0 ? magnitude : -magnitude
-                        let v = Int(ptr[i + c]) + n
-                        ptr[i + c] = UInt8(max(0, min(255, v)))
+                    // One 64-bit SplitMix64 draw supplies 16 independent bits per channel (4x-8x fewer RNG calls).
+                    let rnd = r.next()
+                    for c in 0..<channels {
+                        let bits = (rnd >> (c &* 16)) & 0xFFFF
+                        let magnitude = Int((bits & 0x7FFF) % 3) + 2
+                        let n = (bits & 0x8000) == 0 ? magnitude : -magnitude
+                        ptr[i + c] = UInt8(clamping: Int(ptr[i + c]) + n)
                     }
                 }
                 i += 4
@@ -368,12 +473,25 @@ struct SplitMix64 {
 
 /// Words for the Clean Photo window.
 enum CleanText {
-    /// "412 KB", "2.4 MB": the same numbers Finder shows.
-    static func size(_ bytes: Int64) -> String {
+    private static let lock = NSLock()
+    private static let kbFormatter: ByteCountFormatter = {
         let f = ByteCountFormatter()
         f.countStyle = .file
-        f.allowedUnits = bytes < 1_000_000 ? [.useKB] : [.useMB, .useGB]
-        return f.string(fromByteCount: bytes)
+        f.allowedUnits = [.useKB]
+        return f
+    }()
+    private static let mbFormatter: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        f.allowedUnits = [.useMB, .useGB]
+        return f
+    }()
+
+    /// "412 KB", "2.4 MB": the same numbers Finder shows.
+    static func size(_ bytes: Int64) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return (bytes < 1_000_000 ? kbFormatter : mbFormatter).string(fromByteCount: bytes)
     }
 
     /// A neutral name so the original filename never leaks a place, date, person or device.

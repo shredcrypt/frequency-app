@@ -266,6 +266,41 @@ struct Favorite: Identifiable, Hashable, Codable {
     var id: String { profile.map { "\($0)|\(url)" } ?? url }
 }
 
+/// Reads a small saved list (bookmarks, history) without ever risking it: a damaged file is kept under another
+/// name, and one that can't be opened is left alone, so the next save can't wipe either.
+enum SavedList {
+    enum Problem: Equatable {
+        /// The file was damaged. It now has this name, and a new list may be saved.
+        case keptAs(String)
+        /// The file is there but can't be opened or moved. Nothing may be saved over it.
+        case untouched(String)
+    }
+
+    static func read<T: Decodable>(_ type: T.Type, from file: URL, now: Date = Date()) -> (list: T?, problem: Problem?) {
+        let data: Data
+        do {
+            data = try Data(contentsOf: file)
+        } catch CocoaError.fileReadNoSuchFile {
+            return (nil, nil)
+        } catch {
+            return (nil, .untouched(error.localizedDescription))
+        }
+        do {
+            return (try JSONDecoder().decode(type, from: data), nil)
+        } catch {
+            let base = file.deletingPathExtension().lastPathComponent
+            let kept = file.deletingLastPathComponent()
+                .appendingPathComponent("\(base)-damaged-\(Int(now.timeIntervalSince1970)).\(file.pathExtension)")
+            do {
+                try FileManager.default.moveItem(at: file, to: kept)
+                return (nil, .keptAs(kept.lastPathComponent))
+            } catch {
+                return (nil, .untouched(error.localizedDescription))
+            }
+        }
+    }
+}
+
 /// Which profile a bookmark opens in. Profiles are named as in BrowserProfile.
 enum BookmarkProfiles {
     static let all = ["main", "profile2", "profile3", "profile4"]

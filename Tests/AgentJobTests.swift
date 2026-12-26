@@ -133,9 +133,39 @@ final class AgentJobTests: XCTestCase {
         XCTAssertEqual(AgentJob.pseudoStep("wait:Uploaded")?.kind, "wait")
         XCTAssertEqual(AgentJob.pseudoStep("until:document.title")?.body, "document.title")
         XCTAssertNil(AgentJob.pseudoStep("button|Post"))
+        XCTAssertEqual(AgentJob.pseudoStep("type:#a|b")?.kind, "type")
     }
 
-    func testHandoffParses() {
+    func testTypingStep() {
+        let t = AgentJob.typeTarget("input[name=title]|One | two")
+        XCTAssertEqual(t?.selector, "input[name=title]")
+        XCTAssertEqual(t?.text, "One | two")
+        XCTAssertNil(AgentJob.typeTarget("no text"))
+        XCTAssertNil(AgentJob.typeTarget("#a|"))
+        func ask(_ site: String, _ url: String, _ click: String) -> Result<AgentJob.Request, AgentJob.ParseError> {
+            AgentJob.parse(Data(#"{"id":"a","op":"read","site":"\#(site)","url":"\#(url)","clicks":["\#(click)"]}"#.utf8))
+        }
+        guard case .success = ask("web", "https://x.com/", "type:#a|hello") else { return XCTFail("a good typing step was refused") }
+        guard case .failure(.badType) = ask("web", "https://x.com/", "type:hello") else { return XCTFail("no box named") }
+        guard case .failure(.badType) = ask("web", "https://x.com/", "type:") else { return XCTFail("empty") }
+        // Typing on Instagram belongs to the Send button only.
+        for site in ["web", "instagram"] {
+            guard case .failure(.needsSendButton) = ask(site, "https://www.instagram.com/x/", "type:#a|hello") else { return XCTFail(site) }
+        }
+    }
+
+    func testTypedTextIsCompared() {
+        XCTAssertTrue(AgentJob.typedOK("Hello  there", shown: "Hello there\n"))
+        XCTAssertTrue(AgentJob.typedOK("1000", shown: "1,000"))
+        XCTAssertTrue(AgentJob.typedOK("5", shown: "$5.00"))
+        XCTAssertTrue(AgentJob.typedOK("❤️", shown: "❤️"))
+        XCTAssertFalse(AgentJob.typedOK("Hello there", shown: "Hello the"))
+        XCTAssertFalse(AgentJob.typedOK("5", shown: "55"))
+        XCTAssertFalse(AgentJob.typedOK("new", shown: "newold"))
+        XCTAssertFalse(AgentJob.typedOK("new", shown: ""))
+    }
+
+    func testHandoffAndWhoAmIParse() {
         let ok = AgentJob.parse(Data(#"{"id":"a","op":"handoff","site":"profile3","url":"https://x.com/","message":"Log into X here","wait":5}"#.utf8))
         guard case .success(let job) = ok else { return XCTFail("\(ok)") }
         XCTAssertEqual(job.message, "Log into X here")
@@ -178,6 +208,121 @@ final class AgentJobTests: XCTestCase {
         guard case .failure(.tooLong) = ask(1001) else { return XCTFail("1001 characters must be refused") }
     }
 
+    func testStepLimit() {
+        var job = AgentJob.Request(id: "1", op: "read", site: "web", account: "", url: "https://example.com/", steps: [], script: "", seconds: 30)
+        XCTAssertEqual(AgentJob.stepLimit(job), 45)
+        job.files = ["/tmp/a.mp4"]
+        XCTAssertEqual(AgentJob.stepLimit(job), 300)
+        for (asked, got) in [(1, 5), (120, 120), (900, 300), (-3, 300)] {
+            job.stepWait = asked
+            XCTAssertEqual(AgentJob.stepLimit(job), got)
+        }
+    }
+
+    func testGaveUpSaysWhy() {
+        XCTAssertEqual(AgentJob.scriptError(#"{"error":"TypeError: x is null"}"#), "TypeError: x is null")
+        XCTAssertEqual(AgentJob.scriptError("true"), "")
+        XCTAssertEqual(AgentJob.scriptError("{}"), "")
+        let slow = AgentJob.gaveUp("Posted", seconds: 45, limit: 45, scriptError: "")
+        XCTAssertTrue(slow.contains("45 seconds") && slow.contains("stepWait"))
+        XCTAssertTrue(AgentJob.gaveUp("a.b", seconds: 45, limit: 45, scriptError: "TypeError: a is null").contains("TypeError"))
+        XCTAssertTrue(AgentJob.gaveUp("a(", seconds: 0, limit: 45, scriptError: "SyntaxError: x").contains("not valid JavaScript"))
+        XCTAssertFalse(AgentJob.gaveUp("a", seconds: 300, limit: 300, scriptError: "").contains("stepWait"))
+    }
+
+    func testSwitchesInSettings() throws {
+        let name = "agent-rules-test"
+        let d = try XCTUnwrap(UserDefaults(suiteName: name))
+        d.removePersistentDomain(forName: name)
+        defer { d.removePersistentDomain(forName: name) }
+        func ask(_ extra: [String: Any]) throws -> AgentJob.Request {
+            var o: [String: Any] = ["id": "1", "op": "read", "site": "web", "url": "https://example.com/"]
+            o.merge(extra) { _, new in new }
+            return try AgentJob.parse(AgentJob.encode(o)).get()
+        }
+        let read = try ask([:]), waits = try ask(["clicks": ["wait:Hello"]]), step = try ask(["steps": ["Go"]])
+        let types = try ask(["clicks": ["type:#a|b"]]), script = try ask(["script": "1"]), chat = try ask(["site": "instagram", "account": "1", "chat": "someone"])
+        // Nothing chosen yet: as it always was.
+        XCTAssertEqual(AgentRules(d), AgentRules())
+        for job in [read, waits, step, types, script, chat] { XCTAssertNil(AgentRules(d).refusal(job)) }
+        // Read only: a script counts as pressing.
+        d.set(false, forKey: AgentRules.Key.press)
+        for job in [read, waits, chat] { XCTAssertNil(AgentRules(d).refusal(job)) }
+        for job in [step, types, script] { XCTAssertEqual(AgentRules(d).refusal(job), AgentRules.pressOff) }
+        d.set(false, forKey: AgentRules.Key.chats)
+        XCTAssertEqual(AgentRules(d).refusal(chat), AgentRules.chatsOff)
+        XCTAssertNil(AgentRules(d).refusal(read))
+        d.set(false, forKey: AgentRules.Key.on)
+        for job in [read, step, chat] { XCTAssertEqual(AgentRules(d).refusal(job), AgentRules.isOff) }
+        for (saved, used) in [(0, 1), (2, 2), (99, 3)] {
+            d.set(saved, forKey: AgentRules.Key.pages)
+            XCTAssertEqual(AgentRules(d).pages, used)
+        }
+    }
+
+    func testMousePath() {
+        let a = CGPoint(x: 550, y: 400)
+        for b in [CGPoint(x: 100, y: 90), CGPoint(x: 1000, y: 700), CGPoint(x: 560, y: 400), CGPoint(x: 550, y: 20)] {
+            let way = MousePath.points(from: a, to: b), all = [a] + way
+            XCTAssertEqual(way.last, b)
+            XCTAssertEqual(way, MousePath.points(from: a, to: b))
+            let d = hypot(b.x - a.x, b.y - a.y), steps = zip(all, way).map { hypot($1.x - $0.x, $1.y - $0.y) }
+            XCTAssertLessThanOrEqual(Double(way.count), 0.8 * MousePath.perSecond + 1)
+            // Gentle at both ends, no jumps, and never far off the straight line.
+            XCTAssertLessThan(steps.first!, steps.max()!)
+            XCTAssertLessThan(steps.last!, steps.max()!)
+            XCTAssertLessThan(steps.reduce(0, +), d * 1.15)
+            for p in way { XCTAssertLessThanOrEqual(abs((p.x - a.x) * (b.y - a.y) - (p.y - a.y) * (b.x - a.x)) / d, 71) }
+        }
+        XCTAssertEqual(MousePath.points(from: a, to: a), [a])
+    }
+
+    private struct Dice: RandomNumberGenerator {
+        var state: UInt64
+        mutating func next() -> UInt64 {
+            state &+= 0x9E3779B97F4A7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58476D1CE4E5B9
+            z = (z ^ (z >> 27)) &* 0x94D049BB133111EB
+            return z ^ (z >> 31)
+        }
+    }
+
+    func testMouseMovesLikeAHand() {
+        var dice = Dice(state: 7)
+        let a = CGPoint(x: 550, y: 400), page = CGSize(width: 1100, height: 800)
+        for b in [CGPoint(x: 100, y: 90), CGPoint(x: 1090, y: 790), CGPoint(x: 560, y: 400), CGPoint(x: 550, y: 20)] {
+            let button = CGRect(x: b.x - 30, y: b.y - 12, width: 60, height: 24)
+            var ways: [[CGPoint]] = [], further = 0
+            for _ in 0..<200 {
+                let way = MousePath.natural(from: a, to: b, target: button, page: page, using: &dice), all = [a] + way
+                XCTAssertEqual(way.last, b)
+                XCTAssertLessThan(Double(way.count) / MousePath.perSecond, 1.5)
+                for p in way.dropLast() { XCTAssertTrue(p.x >= 0 && p.y >= 0 && p.x <= page.width && p.y <= page.height, "\(p)") }
+                // No jumps: never more than a small part of the way at once.
+                let d = hypot(b.x - a.x, b.y - a.y), most = zip(all, way).map { hypot($1.x - $0.x, $1.y - $0.y) }.max()!
+                XCTAssertLessThan(most, max(d * 0.3, 8))
+                // Going too far still ends on the button.
+                let arrived = way.suffix(7)
+                if d > 120, arrived.allSatisfy({ button.contains($0) }) { further += 1 }
+                ways.append(way)
+            }
+            XCTAssertEqual(Set(ways.map { "\($0)" }).count, 200, "every way is a new one")
+            if hypot(b.x - a.x, b.y - a.y) > 120 { XCTAssertGreaterThan(further, 40) }
+        }
+        XCTAssertEqual(MousePath.natural(from: a, to: a, target: .zero, page: page, using: &dice), [a])
+    }
+
+    func testTypingRhythm() {
+        var dice = Dice(state: 3)
+        let short = TypingRhythm.waits("Hey, how are you?", using: &dice)
+        XCTAssertEqual(short.count, 17)
+        XCTAssertGreaterThan(Set(short).count, 15)
+        XCTAssertTrue(short.allSatisfy { $0 >= 0.045 && $0 <= 0.5 })
+        XCTAssertEqual(TypingRhythm.waits(String(repeating: "word ", count: 400), using: &dice).reduce(0, +), TypingRhythm.most, accuracy: 0.01)
+        XCTAssertTrue(TypingRhythm.waits("", using: &dice).isEmpty)
+    }
+
     func testPatienceMatchesTheScript() {
         func job(_ extra: [String: Any]) -> AgentJob.Request? {
             var o: [String: Any] = ["id": "1", "op": "read", "site": "fansly", "url": "https://fansly.com/"]
@@ -185,9 +330,11 @@ final class AgentJobTests: XCTestCase {
             return try? AgentJob.parse(AgentJob.encode(o)).get()
         }
         XCTAssertEqual(job([:]).map(AgentJob.patience), 150)
-        XCTAssertEqual(job(["clicks": ["wait:Sent", "a"]]).map(AgentJob.patience), 450)
+        XCTAssertEqual(job(["clicks": ["wait:Sent", "a"]]).map(AgentJob.patience), 207)
+        XCTAssertEqual(job(["clicks": ["wait:Sent", "until:1"], "stepWait": 120]).map(AgentJob.patience), 402)
         XCTAssertEqual(job(["site": "profile3", "wait": 100]).map(AgentJob.patience), 280)
-        XCTAssertEqual(job(["site": "profile3", "wait": 100, "clicks": ["a"]]).map(AgentJob.patience), 380)
+        XCTAssertEqual(job(["site": "profile3", "wait": 100, "clicks": ["a"]]).map(AgentJob.patience), 386)
+        XCTAssertEqual(job(["clicks": ["type:#a|b", "a"]]).map(AgentJob.patience), 177)
         XCTAssertTrue(AgentJob.runsAlone("instagram"))
         XCTAssertFalse(AgentJob.runsAlone("web"))
     }

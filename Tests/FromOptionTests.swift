@@ -47,7 +47,7 @@ final class FromOptionTests: XCTestCase {
     func testTheSameAliasIsOnlyOfferedOnce() {
         let accounts = [account(1, "one@gmail.com"), account(2, "two@gmail.com")]
         let aliases: [Int64: [SendAsRecord]] = [
-            1: [sendAs(1, "Shared@Profile 2.xyz")],
+            1: [sendAs(1, "Shared@Example.com")],
             2: [sendAs(2, "shared@example.com")],
         ]
 

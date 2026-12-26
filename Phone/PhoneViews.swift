@@ -249,7 +249,6 @@ struct ChatView: View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
-                  VStack(spacing: 0) {
                     LazyVStack(spacing: 4) {
                         if store.hasMore[chatID] == true {
                             Button("Earlier messages") { store.loadOlder(chatID) }.font(.footnote).padding(6)
@@ -265,16 +264,16 @@ struct ChatView: View {
                                 Text(ChatRowView.time(m.ts) == Self.clock(m.ts) ? "Today" : ChatRowView.time(m.ts))
                                     .font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.top, 8)
                             }
-                            Bubble(m: m, network: chat?.network ?? "", group: chat?.isGroup ?? false, open: { viewer = $0 }).id(m.id)
+                            Bubble(m: m, network: chat?.network ?? "", group: chat?.isGroup ?? false, open: { viewer = $0 })
+                                .messageRow(m.id, newest: i == list.count - 1, space: 8)
                         }
                     }
-                    .padding(.horizontal, 10).padding(.vertical, 8)
-                    NewestInView.End()
-                  }
+                    .padding(.horizontal, 10).padding(.top, 8)
+                    .background(NewestInView.Watcher())
                 }
                 .scrollDismissesKeyboard(.interactively)
                 // The keyboard, the AI draft and the box below shrink this list; the newest message stays in view.
-                .modifier(NewestInView(proxy: proxy, newestID: list.last?.id))
+                .modifier(NewestInView(proxy: proxy, messages: list))
             }
             composer
         }

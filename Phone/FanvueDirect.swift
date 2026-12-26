@@ -399,7 +399,6 @@ struct FanvueDirectChat: View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
             ScrollView {
-              VStack(spacing: 0) {
                 LazyVStack(spacing: 6) {
                     ForEach(fv.messages[fan] ?? []) { m in
                         HStack {
@@ -410,14 +409,14 @@ struct FanvueDirectChat: View {
                                 .background(m.fromMe ? Networks.color("fanvue") : Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 18))
                             if !m.fromMe { Spacer(minLength: 50) }
                         }
+                        .messageRow(m.id, newest: m.id == fv.messages[fan]?.last?.id, space: 10)
                     }
                 }
-                .padding(10)
-                NewestInView.End()
-              }
+                .padding([.horizontal, .top], 10)
+                .background(NewestInView.Watcher())
             }
             // The keyboard and the box below shrink this list; the newest message stays in view.
-            .modifier(NewestInView(proxy: proxy, newestID: fv.messages[fan]?.last?.id))
+            .modifier(NewestInView(proxy: proxy, messages: fv.messages[fan] ?? []))
             }
             if let error { Text(error).font(.caption).foregroundStyle(.red) }
             draftNotes.padding(.horizontal, 12)

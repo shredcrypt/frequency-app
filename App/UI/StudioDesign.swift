@@ -68,6 +68,13 @@ enum StudioSectionMeta {
             subtitle: "OpenRouter draft models, pop-up reply cards, tone rules, and per-app overrides."
         ),
         StudioSectionDescriptor(
+            section: "AI on Websites",
+            group: "Workspace",
+            symbol: "cursorarrow.rays",
+            gradient: [Color(red: 0.95, green: 0.42, blue: 0.55), Color(red: 0.80, green: 0.24, blue: 0.44)],
+            subtitle: "What the AI may do when it uses a website for you, and how fast."
+        ),
+        StudioSectionDescriptor(
             section: "Fanvue",
             group: "Workspace",
             symbol: "heart.fill",
@@ -79,7 +86,7 @@ enum StudioSectionMeta {
             group: "Devices & Security",
             symbol: "iphone",
             gradient: [Color(red: 0.35, green: 0.38, blue: 0.46), Color(red: 0.22, green: 0.24, blue: 0.30)],
-            subtitle: "Encrypted iPhone companion pairing, 7-day sideload renewal, and Cloudflare relay."
+            subtitle: "Encrypted iPhone companion pairing, 7-day sideload renewal, and your own Cloudflare relay."
         ),
         StudioSectionDescriptor(
             section: "Safety",
@@ -161,19 +168,20 @@ struct StudioSectionHeader: View {
     }
 
     var body: some View {
+        let lang = AppLanguageManager.shared
         HStack(alignment: .center, spacing: 14) {
             StudioIconBadge(symbol: symbol, gradient: gradient, size: 42, cornerRadius: 10.5)
                 .shadow(color: (gradient.first ?? .accentColor).opacity(0.24), radius: 6, y: 2)
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
-                    Text(title)
+                    Text(lang.tr(title))
                         .font(.system(size: 19, weight: .bold))
                     if let badgeText, !badgeText.isEmpty {
-                        StudioStatusPill(text: badgeText, color: badgeColor)
+                        StudioStatusPill(text: lang.tr(badgeText), color: badgeColor)
                     }
                 }
                 if !subtitle.isEmpty {
-                    Text(subtitle)
+                    Text(lang.tr(subtitle))
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)

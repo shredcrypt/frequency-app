@@ -38,6 +38,8 @@ final class ComposerDraftStore {
 
     private(set) var drafts: [String: SavedDraft] = [:]
     private let url: URL
+    /// The saved file is there but couldn't be opened: nothing is saved over it. New drafts stay until Frequency closes.
+    private var cannotSave = false
 
     /// `url` is injectable so a test can use a temporary file and never touch the real library.
     init(url: URL? = nil) {
@@ -67,6 +69,7 @@ final class ComposerDraftStore {
     /// Kept for the lifetime of the app even if the file cannot be written: a draft is never
     /// silently thrown away because the disk was busy.
     func persist() {
+        guard !cannotSave else { return AppLog.write("mail: draft not saved, the drafts file couldn't be opened") }
         do {
             try FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
                                                     withIntermediateDirectories: true)
@@ -80,14 +83,17 @@ final class ComposerDraftStore {
     }
 
     private func load() {
-        guard let data = try? Data(contentsOf: url) else { return }
-        do {
-            let list = try JSONDecoder().decode([SavedDraft].self, from: data)
-            drafts = Dictionary(list.map { ($0.key, $0) }, uniquingKeysWith: { a, b in
-                a.updatedAt >= b.updatedAt ? a : b
-            })
-        } catch {
-            AppLog.write("mail: couldn't read saved drafts — \(error.localizedDescription)")
+        let read = SavedList.read([SavedDraft].self, from: url)
+        drafts = Dictionary((read.list ?? []).map { ($0.key, $0) }, uniquingKeysWith: { a, b in
+            a.updatedAt >= b.updatedAt ? a : b
+        })
+        switch read.problem {
+        case nil: break
+        case .keptAs(let name):
+            AppLog.write("mail: the saved drafts file was damaged and is kept as \(name)")
+        case .untouched(let why):
+            cannotSave = true
+            AppLog.write("mail: saved drafts couldn't be opened, so nothing is saved over them until a restart: \(why)")
         }
     }
 }

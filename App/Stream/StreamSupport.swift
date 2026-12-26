@@ -132,7 +132,13 @@ enum StreamDisk {
         catch let e as CocoaError where e.code == .fileReadNoSuchFile { return nil }
         catch { AppLog.write("stream: could not read \(name): \(error.localizedDescription)"); return nil }
         do { return try JSONSerialization.jsonObject(with: data) }
-        catch { AppLog.write("stream: saved \(name) is unreadable: \(error.localizedDescription)"); return nil }
+        catch {
+            // Kept under another name, so the next save can't wipe it.
+            let kept = StreamPaths.support.appendingPathComponent("damaged-\(Int(Date().timeIntervalSince1970))-\(name)")
+            try? FileManager.default.moveItem(at: url, to: kept)
+            AppLog.write("stream: saved \(name) is unreadable, kept as \(kept.lastPathComponent): \(error.localizedDescription)")
+            return nil
+        }
     }
     /// Serializes now (so later mutations don't race), writes in the background.
     static func write(_ obj: Any, _ name: String) {

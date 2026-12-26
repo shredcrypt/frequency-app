@@ -19,7 +19,7 @@ func TestDraftReadsTheWholeCurrentConversation(t *testing.T) {
 	e, st := newAIEngine(t)
 	ctx := context.Background()
 	acct, _ := st.UpsertAccount(ctx, "signal", "+15550031", "Signal")
-	chat, _ := st.UpsertChat(ctx, acct, store.ChatInfo{RemoteID: "marcus", Kind: "dm", Title: "Alex"})
+	chat, _ := st.UpsertChat(ctx, acct, store.ChatInfo{RemoteID: "alex", Kind: "dm", Title: "Alex"})
 	if err := st.SetSecret(ctx, 0, "openrouter_key", "test-key"); err != nil {
 		t.Fatal(err)
 	}

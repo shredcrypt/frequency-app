@@ -16,24 +16,37 @@ enum BrowserMemory {
         let pids = await Task.detached(priority: .utility) { webKitPIDs() }.value
         guard !pids.isEmpty else { return [:] }
 
+        let targetPIDs = Array(pids.prefix(40))
+        let maxConcurrent = 6
         var result: [String: Int] = [:]
-        // lsof on every process isn't free; a browser this size never has more than a few dozen.
-        for pid in pids.prefix(40) {
-            let output = await Task.detached(priority: .utility) {
-                (footprint(pid), openFiles(pid))
-            }.value
-            let mb = megabytes(output.0)
-            guard mb > 0 else { continue }
-            var claimed = false
-            for store in stores where !store.uuid.isEmpty {
-                if output.1.contains(store.uuid) {
-                    result[store.id, default: 0] += mb
-                    claimed = true
+        // Probe processes with bounded parallelism (up to 6 at once) instead of serially.
+        await withTaskGroup(of: (Int, String).self) { group in
+            var next = 0
+            func enqueue() {
+                guard next < targetPIDs.count else { return }
+                let pid = targetPIDs[next]
+                next += 1
+                group.addTask(priority: .utility) {
+                    let mb = megabytes(footprint(pid))
+                    guard mb > 0 else { return (0, "") }
+                    return (mb, openFiles(pid))
                 }
             }
-            if !claimed { result[Self.otherKey, default: 0] += mb }
+            for _ in 0..<min(maxConcurrent, targetPIDs.count) { enqueue() }
+            for await (mb, files) in group {
+                enqueue()
+                guard mb > 0 else { continue }
+                var claimed = false
+                for store in stores where !store.uuid.isEmpty {
+                    if files.contains(store.uuid) {
+                        result[store.id, default: 0] += mb
+                        claimed = true
+                    }
+                }
+                if !claimed { result[Self.otherKey, default: 0] += mb }
+            }
         }
-        AppLog.write("browser: memory check looked at \(min(pids.count, 40)) WebKit process(es)")
+        AppLog.write("browser: memory check looked at \(targetPIDs.count) WebKit process(es)")
         return result
     }
 
@@ -75,11 +88,11 @@ enum BrowserMemory {
         return String(data: data, encoding: .utf8) ?? ""
     }
 
+    private static let sizeRegex = try! NSRegularExpression(pattern: #"([0-9]+(?:\.[0-9]+)?)\s*(GB|MB|KB|B)"#, options: [.caseInsensitive])
+
     /// footprint prints lines like "Footprint: 83.40 MB". Take the first size with a unit.
     private static func megabytes(_ text: String) -> Int {
-        let pattern = #"(?i)([0-9]+(?:\.[0-9]+)?)\s*(GB|MB|KB|B)"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+        guard let match = sizeRegex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
               let numberRange = Range(match.range(at: 1), in: text),
               let unitRange = Range(match.range(at: 2), in: text),
               let value = Double(text[numberRange]) else { return 0 }

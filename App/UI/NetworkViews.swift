@@ -17,11 +17,10 @@ struct NetworkBadge: View {
 struct FaviconBadge: View {
     let host: String
     var size: CGFloat = 14
-    @StateObject private var icons = BrowserFaviconStore.shared
 
     var body: some View {
         Group {
-            if let image = icons.image(for: host) {
+            if let image = BrowserFaviconStore.shared.image(for: host) {
                 Image(nsImage: image).resizable().scaledToFit()
                     .frame(width: size.z, height: size.z)
                     .clipShape(RoundedRectangle(cornerRadius: max(2, size * 0.22)))
@@ -33,7 +32,7 @@ struct FaviconBadge: View {
                     .background(Color.gray, in: Circle())
             }
         }
-        .task(id: host) { await icons.load(host: host) }
+        .task(id: host) { await BrowserFaviconStore.shared.load(host: host) }
     }
 }
 

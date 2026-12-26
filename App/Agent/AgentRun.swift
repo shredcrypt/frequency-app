@@ -10,6 +10,8 @@ enum AgentStop: Error {
     case putBack
     /// The profile's isolated VPN tunnel stopped, changed IP, or collided mid-run.
     case tunnelBlocked(String)
+    /// Switched off in Settings → AI on Websites while it was running.
+    case switchedOff(String)
 }
 
 /// One "your turn" moment: the message shown, the note typed back, and the wait for Done.
@@ -155,6 +157,8 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
         if let reason = tunnelBlockedReason { throw AgentStop.tunnelBlocked(reason) }
         if target.profileID != nil, let why = AgentDesk.blocked(lane: target.lane, pageOpen: true) { throw AgentStop.tunnelBlocked(why) }
         if Self.callerGone(job, legacy: legacy, since: asked) { throw AgentStop.callerGone }
+        // What you send with the Send button is yours, so this doesn't stop it.
+        if !outbox, !AgentRules.current.on { throw AgentStop.switchedOff(AgentRules.isOff) }
         return waited
     }
 
@@ -174,6 +178,13 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
                                                           reason: "Reading a page in the background")
         defer { ProcessInfo.processInfo.endActivity(awake); heldStore = nil }
         let label = target.label
+        // It can have been switched off while this stood in line.
+        if job.op != "outbox-add", let why = AgentRules.current.refusal(job) {
+            send(["ok": false, "error": why])
+            AgentActivity.shared.finish(task, failure: "switched off in Settings", note: nil)
+            AppLog.write("agent: not started site=\(job.site): switched off in Settings")
+            return
+        }
         guard let url = target.url else {
             send(["ok": false, "error": "That ask had no page to open."])
             AgentActivity.shared.finish(task, failure: "had no page to open", note: nil)
@@ -336,22 +347,22 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
             for step in job.steps {
                 try mayPress(hidden)
                 task.update("\(label) · \(step)")
-                let hit = try await hidden.click(step, until: Date().addingTimeInterval(12))
-                if !hit {
-                    let message = "Couldn't find \"\(step)\" on the page. The window you are using was left as it is."
+                if let reason = try await hidden.click(step, until: Date().addingTimeInterval(12)) {
+                    let missing = reason == AgentPage.notThere
+                    let message = (missing ? "Couldn't find \"\(step)\" on the page." : "Couldn't press \"\(step)\" (\(reason)).") + " The window you are using was left as it is."
                     let reply: [String: Any] = ["id": job.id, "ok": false, "error": message, "youAreUsingFrequency": NSApp.isActive]
                     send(reply.merging(fromPerson) { _, new in new })
                     AppLog.write("agent: read failed: \(message)")
-                    return ("couldn't find \"\(step)\"", nil)
+                    return (missing ? "couldn't find \"\(step)\"" : "couldn't press \"\(step)\" (\(reason))", nil)
                 }
                 stepped.append(step)
-                try await Task.sleep(for: .milliseconds(700))
+                try await rest(700)
             }
             pendingFiles = job.files.map { URL(fileURLWithPath: $0) }
             defer { pendingFiles = [] }
             for target in job.clicks {
-                // Steps between clicks: "wait:TEXT" (page text appears, up to 5 min), "until:JS" (expression
-                // turns true, up to 5 min, e.g. an upload finishing), "js:JS" (run once, result returned).
+                // Steps between clicks: "wait:TEXT" (page text appears), "until:JS" (expression turns true,
+                // e.g. an upload finishing; both up to AgentJob.stepLimit), "js:JS" (run once, result returned).
                 if let step = AgentJob.pseudoStep(target) {
                     task.update("\(label) · \(step.kind)")
                     if step.kind != "wait" { try mayPress(hidden) }
@@ -360,28 +371,63 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
                         try mayPress(hidden)   // the page can have moved while this was paused
                         results.append((try? await hidden.script(step.body)) ?? "")
                         clicked.append(target)
-                        try await Task.sleep(for: .milliseconds(600))
+                        try await rest(600)
                         continue
                     }
-                    var until = Date().addingTimeInterval(300)
-                    var ok = false
+                    if step.kind == "type" {
+                        let (selector, text) = AgentJob.typeTarget(step.body) ?? ("", "")
+                        let typed = try await hidden.type(text, into: selector, until: Date().addingTimeInterval(12))
+                        if let reason = typed.problem {
+                            let message = "Couldn't type into \"\(selector)\" (\(reason)). The window you are using was left as it is."
+                            var reply: [String: Any] = ["id": job.id, "ok": false, "error": message, "clicked": clicked, "results": results,
+                                                        "youAreUsingFrequency": NSApp.isActive]
+                            if !typed.shown.isEmpty { reply["boxShows"] = typed.shown }
+                            send(reply.merging(fromPerson) { _, new in new })
+                            AppLog.write("agent: typing failed: \(reason)")
+                            return ("couldn't type (\(reason))", nil)
+                        }
+                        results.append(typed.shown)
+                        clicked.append(target)
+                        AppLog.write("agent: typed into one box site=\(job.site)")
+                        try await rest(600)
+                        continue
+                    }
+                    let limit = AgentJob.stepLimit(job), began = Date()
+                    var until = began.addingTimeInterval(TimeInterval(limit))
+                    var ok = false, scriptError = "", pausedFor: TimeInterval = 0
                     while Date() < until {
-                        until += try await gate()
+                        let paused = try await gate()
+                        until += paused
+                        pausedFor += paused
                         if step.kind != "wait" { try mayPress(hidden) }
                         if step.kind == "wait" {
                             if (try? await hidden.text())?.localizedCaseInsensitiveContains(step.body) == true { ok = true; break }
-                        } else if let v = try? await hidden.script("(() => !!(\(step.body)))()"), v == "true" || v == "1" {
-                            ok = true; break
+                        } else {
+                            do {
+                                let v = try await hidden.script("(() => !!(\(step.body)))()")
+                                if v == "true" || v == "1" { ok = true; break }
+                                scriptError = AgentJob.scriptError(v)
+                            } catch let error as NSError {
+                                scriptError = error.userInfo["WKJavaScriptExceptionMessage"] as? String ?? ""
+                                // It can never turn true, so don't wait for it. Other errors can pass while a page loads.
+                                if scriptError.contains("SyntaxError") { break }
+                            }
                         }
                         try await Task.sleep(for: .milliseconds(500))
                     }
                     if !ok {
-                        let message = "Waited 5 minutes for \"\(step.body.prefix(80))\" and it didn't happen. The window you are using was left as it is."
-                        let reply: [String: Any] = ["id": job.id, "ok": false, "error": message, "clicked": clicked,
-                                                    "results": results, "youAreUsingFrequency": NSApp.isActive]
+                        let seconds = max(Int((Date().timeIntervalSince(began) - pausedFor).rounded()), 0)
+                        let message = AgentJob.gaveUp(step.body, seconds: seconds, limit: limit, scriptError: scriptError)
+                        // What the page shows instead, so nobody has to ask a second time just to look.
+                        var reply = await pageReply(job, hidden: hidden, url: url)
+                        reply["ok"] = false
+                        reply["error"] = message + " The window you are using was left as it is."
+                        reply["text"] = String((reply["text"] as? String ?? "").prefix(1500))
+                        reply["clicked"] = clicked
+                        reply["results"] = results
                         send(reply.merging(fromPerson) { _, new in new })
-                        AppLog.write("agent: \(step.kind) step timed out")
-                        return ("a wait step timed out", nil)
+                        AppLog.write("agent: \(step.kind) step gave up after \(seconds) s of \(limit)")
+                        return (scriptError.contains("SyntaxError") ? "a step was not valid" : "a wait step timed out", nil)
                     }
                     clicked.append(target)
                     continue
@@ -399,7 +445,7 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
                 }
                 clicked.append(target)
                 AppLog.write("agent: clicked one target site=\(job.site)")
-                try await Task.sleep(for: .milliseconds(900))
+                try await rest(900)
             }
             var waitSeen: Bool?
             if !job.waitText.isEmpty {
@@ -470,6 +516,10 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
             send(["ok": false, "stepsDone": stepped, "clicked": clicked, "error": "Stopped, because whoever asked had given up waiting."])
             AppLog.write("agent: stopped, nobody was waiting for it any more")
             return ("stopped, nobody was waiting for it", nil)
+        } catch AgentStop.switchedOff(let why) {
+            send(["ok": false, "error": why, "stepsDone": stepped, "clicked": clicked, "results": results])
+            AppLog.write("agent: stopped after \(stepped.count) steps and \(clicked.count) clicks: switched off in Settings")
+            return ("switched off in Settings", nil)
         } catch AgentStop.tunnelBlocked(let reason) {
             send(["ok": false, "error": reason, "stepsDone": stepped, "clicked": clicked, "youAreUsingFrequency": NSApp.isActive])
             AppLog.write("agent: stopped for isolated tunnel guard: \(reason)")
@@ -488,6 +538,14 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
     /// and no script runs that could.
     func mayPress(_ hidden: AgentPage) throws {
         if !ownPress, AgentJob.isInstagram(hidden.web?.url?.absoluteString ?? "") { throw Failed(why: AgentJob.plainError(.needsSendButton)) }
+        if !ownPress, job.op != "outbox-add", !AgentRules.current.press { throw AgentStop.switchedOff(AgentRules.pressOff) }
+    }
+
+    /// The pause after a press: what the page needs, a short one of its own with "Short pauses", and 2 seconds
+    /// more when "Take it slow" is on.
+    private func rest(_ milliseconds: Int) async throws {
+        try await Task.sleep(for: .milliseconds(milliseconds + (AgentRules.current.pauses ? Int.random(in: 100...900) : 0)))
+        if AgentRules.current.slow { try await Task.sleep(for: .seconds(AgentRules.slowSeconds)) }
     }
 
     /// What the page looks like right now, in the shape every answer uses.

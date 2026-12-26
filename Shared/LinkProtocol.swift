@@ -22,7 +22,7 @@ enum Link {
 
     /// In the pairing QR code (Mac Settings → iPhone). Secret: whoever has it can talk to this Mac.
     struct Pairing: Codable, Equatable {
-        var relay: String   // https://….workers.dev
+        var relay: String   // https://… (your own relay)
         var room: String    // unguessable room id on the relay
         var key: String     // base64url AES-256 key
         var macName: String

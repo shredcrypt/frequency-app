@@ -4,7 +4,9 @@
 #   read    --site web|profile3|profile4|profile2|fansly|instagram --url https://… [--step …] [--click …] [--script …] [--shot] [--wait SECONDS]
 #   handoff --site profile3|profile4 --url https://… --message "Log into X here, then press Done" [--wait SECONDS]
 #   read … --file /abs/video.mp4   (the page's file chooser gets this file; photos/videos only)
-#   --click 'wait:TEXT' | 'until:JS' | 'js:JS'   (steps between clicks; waits last up to 5 min)
+#   --click 'wait:TEXT' | 'until:JS' | 'js:JS'   (steps between clicks; each wait gives up after 45 s, or 5 min with --file)
+#   --step-wait SECONDS   (your own limit for each wait:/until: step, 5 to 300)
+#   --click 'type:SELECTOR|TEXT'   (clicks that box and types, replacing what was in it; never a password box)
 #   outbox-add --site instagram --account 1 --do follow|message --to USERNAME [--message "one line"] [--again]
 #       (nothing happens on Instagram until the person presses Send in Frequency's toolbar)
 #       --again: only after checking on Instagram that the earlier one really didn't go out
@@ -97,6 +99,8 @@ while i <= len(args):
         req["waitText"] = args[i]; i += 2; continue
     if a == "--hold" and i < len(args):
         req["hold"] = int(args[i]); i += 2; continue
+    if a == "--step-wait" and i < len(args):
+        req["stepWait"] = int(args[i]); i += 2; continue
     if a == "--again":
         req["again"] = True; i += 1; continue
     if a == "--chat" and i < len(args):
@@ -134,9 +138,13 @@ req = json.load(open(sys.argv[1]))
 waits = req.get("op") == "handoff" or (req.get("op") == "read" and str(req.get("site", "")).lower() in ("profile3", "profile4"))
 wait = min(max(int(req.get("wait", 600)), 10), 1800)
 # A read with clicks can stop twice: before them and after.
-# wait:/until: steps between clicks can each take up to 5 minutes (a video upload).
+# The same limit for each wait:/until: step as AgentJob.stepLimit: 45 s, 5 minutes with a file (an upload), or what the caller asked for.
+own = int(req.get("stepWait", 0))
+limit = min(max(own, 5), 300) if own > 0 else 300 if req.get("files") else 45
 slow = sum(1 for c in req.get("clicks", []) if c.startswith(("wait:", "until:")))
-print((wait * (2 if req.get("clicks") else 1) + 180 if waits else 150) + slow * 300)
+# 6 more seconds for each press (scrolling, the mouse on its way there, short pauses, "Take it slow") and 15 more
+# for typing letter by letter (Settings, AI on Websites). The same sum as AgentJob.patience.
+print((wait * (2 if req.get("clicks") else 1) + 180 if waits else 150) + slow * limit + 6 * (len(req.get("steps", [])) + len(req.get("clicks", []))) + 15 * sum(c.startswith("type:") for c in req.get("clicks", [])))
 ' "$tmp" 2>/dev/null || echo 150)
 if (( many )); then
   reply="$home/replies/$id.json"

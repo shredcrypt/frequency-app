@@ -22,6 +22,18 @@ struct BrowserLoginOffer: Identifiable {
     }
 }
 
+/// Recent verification codes extracted from Frequency Mail for a focused one-time-code box.
+struct BrowserOTPOffer: Identifiable {
+    let id = UUID()
+    let tabID: String
+    let site: String
+    let fields: [BrowserLoginField]
+    let activeID: String
+    let split: Int
+    let candidates: [MailOTPCandidate]
+    let canFallbackToSystem: Bool
+}
+
 /// A username and password a page just submitted. Nothing is stored until you press Save.
 struct BrowserSaveOffer: Identifiable {
     let id = UUID()
@@ -116,6 +128,9 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
     /// Nothing is written to Keychain until you press Save.
     var loginOffer: BrowserLoginOffer?
     var saveOffer: BrowserSaveOffer?
+    /// Recent verification codes extracted from Frequency Mail for a focused one-time-code box.
+    var otpOffer: BrowserOTPOffer?
+    @ObservationIgnored private var otpLookupGen = 0
     /// One Touch ID prompt at a time, even if the person clicks several saved logins quickly.
     @ObservationIgnored private var authenticatingAutofill = false
     /// Set when a page wants another app. The site stays on screen until you press Open or Not Now.
@@ -316,6 +331,8 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         if previous != id {
             activeID = id
             if loginOffer?.tabID != id { loginOffer = nil }
+            otpLookupGen &+= 1
+            if otpOffer?.tabID != id { otpOffer = nil }
             if let previous, !StudioMode.shared.isVisibleOnScreen(.webPage(previous)) { hidden(previous) }
         }
         shown(id)
@@ -465,6 +482,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
             tabs[i].profile4 = false
         }
         if loginOffer?.tabID == id { loginOffer = nil }
+        clearOTPOffer(for: id)
         if saveOffer?.tabID == id { saveOffer = nil }
         saveSession()
         if tabs[i].leanTube {
@@ -492,7 +510,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         AppLog.write("browser: one page is now \(on ? "using the isolated Profile 2 account" : "back on the main account")")
     }
 
-    /// True when this tab uses the dedicated "Profile 3" store.
+    /// True when this tab uses the dedicated Profile 3 store.
     func isProfile3Page(_ id: String) -> Bool {
         tab(for: id)?.profile3 ?? false
     }
@@ -512,7 +530,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         AppLog.write("browser: one page is now \(on ? "using the isolated Profile 3 account" : "back on the main account")")
     }
 
-    /// True when this tab uses the dedicated "Profile 4" store.
+    /// True when this tab uses the dedicated Profile 4 store.
     func isProfile4Page(_ id: String) -> Bool {
         tab(for: id)?.profile4 ?? false
     }
@@ -536,6 +554,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
     private func rebuildForAccountChange(_ i: Int, reason: String) {
         let id = tabs[i].id
         if loginOffer?.tabID == id { loginOffer = nil }
+        clearOTPOffer(for: id)
         if saveOffer?.tabID == id { saveOffer = nil }
         saveSession()
         if tabs[i].leanTube {
@@ -568,6 +587,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
             return
         case .switchTab(let wanted):
             if loginOffer?.tabID == id { loginOffer = nil }
+            clearOTPOffer(for: id)
             if saveOffer?.tabID == id { saveOffer = nil }
             if tabs[i].leanTube {
                 YouTubeBrowser.discard(id)
@@ -843,30 +863,38 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
                     return
                 }
             }
+            let allowSystem = SystemAutoFill.enabled && profile(for: targetID) == BrowserProfile.main
             // Apple Passwords is one list for the whole Mac, so only the main profile offers it.
+            // Frequency Mail OTP autofill is available on all non-private profiles, so `.oneTimeCode`
+            // always routes through `AutoFillLogic.popup` (preserving trigger rules) into `.systemCode`.
             switch AutoFillLogic.popup(kind: fieldKind, frequencySaved: saved.count,
-                                       systemEnabled: SystemAutoFill.enabled && profile(for: targetID) == BrowserProfile.main,
+                                       systemEnabled: fieldKind == .oneTimeCode ? true : allowSystem,
                                        privatePage: false,
                                        trigger: trigger) {
             case .frequencyLogins:
+                clearOTPOffer(for: targetID)
                 SystemAutoFill.shared.dismiss()
                 loginOffer = BrowserLoginOffer(tabID: targetID, site: site, fields: fields,
                                                activeID: active, logins: saved)
             case .systemPasswords:
                 if loginOffer?.tabID == targetID { loginOffer = nil }
+                clearOTPOffer(for: targetID)
                 // Closed by a click elsewhere: it stays closed until this box is clicked.
                 guard SystemAutoFill.shared.mayOpen(on: webView, activeID: active, byPointer: byPointer, trigger: trigger) else { return }
                 showSystemPasswords(fields: fields, activeID: active, activeKind: fieldKind, in: webView, trigger: trigger)
             case .systemCode:
                 if loginOffer?.tabID == targetID { loginOffer = nil }
-                guard SystemAutoFill.shared.mayOpen(on: webView, activeID: active, byPointer: byPointer, trigger: trigger) else { return }
-                showSystemCode(fields: kind == "code" ? fields : (activeField.map { [$0] } ?? []),
-                               activeID: active, split: traits.splitCount, in: webView, trigger: trigger)
+                let codeFields = kind == "code" ? fields : (activeField.map { [$0] } ?? [])
+                offerMailOrSystemOTP(targetID: targetID, site: site, fields: codeFields, activeID: active,
+                                     split: traits.splitCount, in: webView, byPointer: byPointer,
+                                     trigger: trigger, allowSystemFallback: allowSystem)
             case .none:
                 if loginOffer?.tabID == targetID { loginOffer = nil }
+                clearOTPOffer(for: targetID)
             }
         case "dismiss":
             if loginOffer?.tabID == targetID { loginOffer = nil }
+            clearOTPOffer(for: targetID)
             SystemAutoFill.shared.pageMoved(webView)
         case "away":
             // A click on the page outside a login box closes Frequency's saved-login list. (The
@@ -874,6 +902,11 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
             if loginOffer?.tabID == targetID {
                 loginOffer = nil
                 AppLog.write("browser passwords: saved-login list closed (click elsewhere on the page)")
+            }
+            let hadOTPOffer = otpOffer?.tabID == targetID
+            clearOTPOffer(for: targetID)
+            if hadOTPOffer {
+                AppLog.write("browser otp: Frequency Mail code list closed (click elsewhere on the page)")
             }
         case "submit":
             guard BrowserPasswordStore.enabled, !isPrivateTarget(targetID, webView: webView) else {
@@ -888,11 +921,13 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
             let address = webView.url?.absoluteString ?? site
             if BrowserSitePolicy.neverSaveMatches(address: address, list: neverSaveHosts) {
                 loginOffer = nil
+                clearOTPOffer()
                 saveOffer = nil
                 AppLog.write("browser passwords: no save offer on this site (it is on the never-save list)")
                 return
             }
             loginOffer = nil
+            clearOTPOffer()
             let alreadySaved = BrowserPasswordStore.matches(site, profile: profile(for: targetID)).contains {
                 $0.username == username && $0.password == password
             }
@@ -1041,10 +1076,129 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         }
     }
 
+    /// Scans recent Frequency Mail (last 15 minutes) for verification codes matching the current
+    /// site first, falling back to Apple's Messages / Mail AutoFill when no recent Frequency Mail
+    /// code is found.
+    /// Invalidates any in-flight Frequency Mail OTP lookup and clears any visible OTP offer
+    /// matching `tabID` (or any offer when `tabID` is `nil`).
+    private func clearOTPOffer(for tabID: String? = nil) {
+        otpLookupGen &+= 1
+        if let tabID {
+            if otpOffer?.tabID == tabID { otpOffer = nil }
+        } else {
+            otpOffer = nil
+        }
+    }
+
+    private func offerMailOrSystemOTP(targetID: String, site: String, fields: [BrowserLoginField],
+                                      activeID: String, split: Int, in web: WKWebView,
+                                      byPointer: Bool, trigger: String, allowSystemFallback: Bool) {
+        guard !fields.isEmpty else {
+            clearOTPOffer(for: targetID)
+            return
+        }
+        otpLookupGen &+= 1
+        let gen = otpLookupGen
+        let nowMS = Int64(Date().timeIntervalSince1970 * 1000)
+        let cutoffMS = nowMS - MailOTPLogic.maxAgeMS
+        guard let db = AppModel.shared.db else {
+            clearOTPOffer(for: targetID)
+            guard allowSystemFallback,
+                  SystemAutoFill.shared.mayOpen(on: web, activeID: activeID, byPointer: byPointer, trigger: trigger) else { return }
+            showSystemCode(fields: fields, activeID: activeID, split: split, in: web, trigger: trigger)
+            return
+        }
+        Task { @MainActor [weak self, weak web] in
+            let sources = await db.read { $0.recentMailOTPSources(sinceMS: cutoffMS, limit: 60) }
+            // Run HTML/regex extraction off the main actor so large recent emails never hitch the UI.
+            let candidates = await Task.detached(priority: .userInitiated) {
+                MailOTPLogic.extractCandidates(from: sources, site: site, nowMS: nowMS)
+            }.value
+            guard let self, let web, self.otpLookupGen == gen,
+                  self.targetWebView(for: targetID) === web,
+                  (self.popupViews[targetID] != nil || self.activeID == targetID),
+                  !self.isPrivateTarget(targetID, webView: web) else { return }
+            if !candidates.isEmpty {
+                SystemAutoFill.shared.dismiss()
+                self.otpOffer = BrowserOTPOffer(
+                    tabID: targetID, site: site, fields: fields, activeID: activeID,
+                    split: split, candidates: Array(candidates.prefix(3)),
+                    canFallbackToSystem: allowSystemFallback
+                )
+                AppLog.write("browser otp: offered \(candidates.count) code(s) from Frequency Mail")
+                return
+            }
+            if self.otpOffer?.tabID == targetID { self.otpOffer = nil }
+            guard allowSystemFallback,
+                  SystemAutoFill.shared.mayOpen(on: web, activeID: activeID, byPointer: byPointer, trigger: trigger) else { return }
+            self.showSystemCode(fields: fields, activeID: activeID, split: split, in: web, trigger: trigger)
+        }
+    }
+
+    /// Fills a single or split OTP input with a code picked from Frequency Mail.
+    func useMailOTP(_ candidate: MailOTPCandidate, for offer: BrowserOTPOffer) {
+        guard otpOffer?.id == offer.id else { return }
+        clearOTPOffer()
+        guard let web = targetWebView(for: offer.tabID) else {
+            message = AppLanguageManager.shared.tr("That page is gone, so the code couldn't be filled. Click the code box again.")
+            return
+        }
+        let isSplit = AutoFillLogic.splitRange.contains(offer.split) && offer.fields.count > 1
+        let script: String?
+        if isSplit {
+            let ids = offer.fields.map(\.id)
+            let chars = Array(candidate.code.map(String.init).prefix(ids.count))
+            if let idsJSON = Self.jsonLiteral(ids), let charsJSON = Self.jsonLiteral(chars) {
+                script = "window.__frequencyBridgeSpread && window.__frequencyBridgeSpread(\(idsJSON), \(charsJSON)) === true"
+            } else {
+                script = nil
+            }
+        } else {
+            let targetID = offer.fields.first(where: { $0.id == offer.activeID })?.id ?? offer.fields[0].id
+            if let idJSON = Self.jsonLiteral(targetID), let valJSON = Self.jsonLiteral(candidate.code) {
+                script = "window.__frequencyBridgeSet && window.__frequencyBridgeSet(\(idJSON), \(valJSON), true) === true"
+            } else {
+                script = nil
+            }
+        }
+        guard let script else {
+            message = AppLanguageManager.shared.tr("Couldn't fill that verification code. Click the code box and try again.")
+            return
+        }
+        web.evaluateJavaScript(script, in: nil, in: BrowserFormRelay.world) { [weak self] result in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if case .success(let value) = result, (value as? Bool) == true {
+                    AppLog.write("browser otp: filled verification code from Frequency Mail")
+                } else {
+                    self.message = AppLanguageManager.shared.tr("Couldn't fill that verification code. Click the code box and try again.")
+                    AppLog.write("browser otp: couldn't fill verification code from Frequency Mail")
+                }
+            }
+        }
+    }
+
+    /// Switches from Frequency Mail's OTP popup to Apple's native Messages / Apple Mail AutoFill.
+    func useSystemOTP(for offer: BrowserOTPOffer) {
+        guard otpOffer?.id == offer.id else { return }
+        clearOTPOffer()
+        guard let web = targetWebView(for: offer.tabID) else {
+            message = AppLanguageManager.shared.tr("That page is gone, so Messages AutoFill couldn't open. Click the code box again.")
+            return
+        }
+        showSystemCode(fields: offer.fields, activeID: offer.activeID, split: offer.split,
+                       in: web, requireKeyboard: false, trigger: "asked")
+    }
+
+    private static func jsonLiteral(_ value: Any) -> String? {
+        guard let data = try? JSONSerialization.data(withJSONObject: value, options: .fragmentsAllowed) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
     /// One native field over a code box, or over the whole row of a split code input, so macOS
     /// offers the code it just got in Messages or Mail.
     private func showSystemCode(fields: [BrowserLoginField], activeID: String, split: Int, in web: WKWebView,
-                                trigger: String = "asked") {
+                                requireKeyboard: Bool = true, trigger: String = "asked") {
         guard !fields.isEmpty else { return }
         let isSplit = AutoFillLogic.splitRange.contains(split) && fields.count > 1
         let boxes = isSplit ? fields : [fields.first(where: { $0.id == activeID }) ?? fields[0]]
@@ -1057,7 +1211,8 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
             cssWidth: box.width, cssHeight: box.height,
             splitIDs: isSplit ? boxes.map(\.id) : [],
             value: isSplit ? boxes.map(\.value).joined() : boxes[0].value)
-        SystemAutoFill.shared.show(on: web, targets: [target], activeID: firstID, trigger: trigger) { [weak self] problem in
+        SystemAutoFill.shared.show(on: web, targets: [target], activeID: firstID,
+                                   requireKeyboard: requireKeyboard, trigger: trigger) { [weak self] problem in
             self?.message = problem
         }
     }
@@ -1078,6 +1233,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     func clearPasswordOffers() {
         loginOffer = nil
+        clearOTPOffer()
         saveOffer = nil
         SystemAutoFill.shared.dismiss()
     }
@@ -1370,6 +1526,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         viewToTab[vid] = nil
         configuredBlockAds.removeValue(forKey: vid)
         if loginOffer?.tabID == id { loginOffer = nil }
+        clearOTPOffer(for: id)
         audioPlaying[id] = false
         v.configuration.userContentController.removeScriptMessageHandler(
             forName: BrowserFormRelay.name, contentWorld: BrowserFormRelay.world
@@ -1521,12 +1678,13 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
     /// the new store is used right away; nothing is deleted.
     func setDataStore(separate: Bool, for id: String) {
         guard let i = tabs.firstIndex(where: { $0.id == id }),
-              tabs[i].separateData != separate || tabs[i].profile3 || tabs[i].profile4 else { return }
+              tabs[i].separateData != separate || tabs[i].profile2 || tabs[i].profile3 || tabs[i].profile4 else { return }
         guard !tabs[i].privatePage else {
             message = "This page is private, so it has no saved sign-ins of its own."
             return
         }
         tabs[i].separateData = separate
+        tabs[i].profile2 = false
         tabs[i].profile3 = false
         tabs[i].profile4 = false
         saveSession()
@@ -1761,6 +1919,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
             loading[id] = true
             failures[id] = nil
             if loginOffer?.tabID == id { loginOffer = nil }
+            clearOTPOffer(for: id)
         }
     }
 
@@ -1952,8 +2111,8 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
                     return
                 }
             }
-            // Every frame is offered the choice, not only the top page: Reddit's player lives in
-            // an iframe, and a choice set on the top page alone never reached it.
+            // Every frame is offered the choice, not only the top page: Reddit's player lives in an
+            // iframe. macOS 27.3 already lets a frame follow the top page (PlaybackPolicyTests).
             applyAutoplay(preferences, for: url)
         }
         decisionHandler(.allow, preferences)
@@ -2222,6 +2381,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         if let popupID = viewToPopup.removeValue(forKey: ObjectIdentifier(webView)) {
             popupViews.removeValue(forKey: popupID)
             if loginOffer?.tabID == popupID { loginOffer = nil }
+            clearOTPOffer(for: popupID)
             if saveOffer?.tabID == popupID { saveOffer = nil }
         }
         windowOwners.removeObject(forKey: webView)
@@ -2267,8 +2427,8 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
                  type: WKMediaCaptureType,
                  decisionHandler: @escaping @MainActor @Sendable (WKPermissionDecision) -> Void) {
         let host = origin.host.lowercased()
-        let isWhatsApp = host == "web.whatsapp.com" || host.hasSuffix(".whatsapp.com")
-        AppLog.write("browser: media capture (\(type.rawValue)) requested by \(host) -> \(isWhatsApp ? "grant" : "prompt")")
+        let isWhatsApp = origin.protocol.lowercased() == "https" && host == "web.whatsapp.com"
+        AppLog.write("browser: media capture (\(type.rawValue)) requested by \(origin.protocol)://\(host) -> \(isWhatsApp ? "grant" : "prompt")")
         decisionHandler(isWhatsApp ? .grant : .prompt)
     }
 }

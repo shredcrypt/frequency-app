@@ -44,6 +44,17 @@ go test -tags "libsqlite3 sqlite_fts5" ./internal/...
   app.log, and a card either way). Quitting normally installs it too. Checks: `--check-update`, `--check-update-refuse`,
   `--check-update-quit` then `--check-update-after` (park a newer FrequencyTest first). Never copy over a running app.
 
+- **GitHub updates.** `AppUpdate.checkGitHubIfDue` asks `origin/main` at most every 15 minutes, when Frequency comes to the front.
+  "Update & Restart" does a fast-forward pull, builds out of sight and restarts. It refuses when tracked files have
+  edits or the branch isn't `main`, so building must never change a tracked file (version numbers come from build settings,
+  not from edits to `Info.plist`). Everything pushed to `main` reaches the person this way: push only what is tested.
+- **Languages.** Words in the app go through `AppLanguageManager.shared.tr("…")`. Add every new one to both
+  `App/en.lproj/Localizable.strings` and `App/zh-Hant.lproj/Localizable.strings`, with the same `%@` places.
+- **Message box place.** It can be at the bottom (normal) or the top (`MessageBoxPlace`, ⌥⌘B). Try chat changes in both.
+- **Checks in the test app** (off screen, made-up data): `scripts/run-check.sh "<flags>" "<log name>" <seconds>`, for example
+  `scripts/run-check.sh "--check-box-top /tmp/box" "check box-top" 90`. Others: `--check-chat-open <folder>`,
+  `--check-chrome-import <a folder laid out like Chrome's>`.
+
 ## Map
 
 - `App/` Mac app (SwiftUI). `App/Phone/` is the Mac end of the iPhone link. `App/Fanvue/` vault, stats, scheduler.
@@ -86,6 +97,9 @@ forward and never opens Frequency when it is closed.
   they are alone in): the engine asks the network who is in the chat before every step (`selfsend.go`). Never loosen that guard. Then
   `self-check --item ID --again` (downloads it back and compares), `self-stop`, `self-unsend`. Test-app check of previews, progress and
   Stop: `scripts/run-check.sh "--check-send-files <folder with an mp4, a photo and a pdf>" "check send-files" 90`.
+- **AI on Websites** (Settings): the person's switches for what an AI may do (`AgentRules`, read fresh every time). A refusal says which
+  switch is off: don't look for another way, ask them. An ask with steps gets 45 seconds per wait unless it says otherwise
+  (`AgentJob.stepLimit`; 300 when a file is sent).
 - **Pause**: the person can pause a sign-in (badge left of the pill, the task window, the bar on an Instagram/Fansly page). Every
   step, click and script passes `AgentRun.gate()` first; a new kind of step must too. Done without a note carries on. Done with a
   note ends the task: the answer has `interrupted: true`, `userNote`, `stepsDone` and `clicked`. Follow the note, and never redo

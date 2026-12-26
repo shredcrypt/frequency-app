@@ -165,7 +165,16 @@ struct BrowserPane: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
                 }
                 suggestionOverlay
-                if !cardShowing, BrowserPasswordStore.enabled, tab?.privatePage != true,
+                if !cardShowing, tab?.privatePage != true,
+                   let otp = model.otpOffer, otp.tabID == tabID, !otp.candidates.isEmpty {
+                    BrowserOTPPopup(
+                        offer: otp,
+                        scale: model.pageScale(for: tabID),
+                        choose: { candidate in model.useMailOTP(candidate, for: otp) },
+                        useSystem: otp.canFallbackToSystem ? { model.useSystemOTP(for: otp) } : nil
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if !cardShowing, BrowserPasswordStore.enabled, tab?.privatePage != true,
                    let offer = model.loginOffer, offer.tabID == tabID {
                     let saved = offer.logins.isEmpty ? BrowserPasswordStore.matches(offer.site, profile: model.profile(for: tabID)) : offer.logins
                     if !saved.isEmpty {
@@ -296,7 +305,7 @@ struct BrowserPane: View {
             }
             .toggleStyle(.switch).controlSize(.small)
             .disabled(tab == nil)
-            .help("Use the separate Profile 4 profile for this tab (its own cookies and sign-ins).")
+            .help("Use the separate Profile 4 for this tab (its own cookies and sign-ins).")
             Toggle(isOn: Binding(get: { tab?.privatePage == true },
                                  set: { model.setPrivatePage($0, for: tabID) })) {
                 Text("Private").font(.caption)
@@ -465,7 +474,7 @@ struct BrowserPane: View {
             }
             .toggleStyle(.switch).controlSize(.small)
             .disabled(tab == nil)
-            .help("Use the separate Profile 4 profile for this tab (its own cookies and sign-ins).")
+            .help("Use the separate Profile 4 for this tab (its own cookies and sign-ins).")
 
             Toggle(isOn: Binding(get: { tab?.privatePage == true },
                                  set: { model.setPrivatePage($0, for: tabID) })) {
@@ -754,7 +763,7 @@ struct BrowserPane: View {
         }
     }
 
-    /// "Profile 3" profile: this tab uses the AI model's own Reddit/X/Fanvue sign-ins, kept apart
+    /// "Profile 3" profile: this tab uses its own sign-ins, kept apart
     /// from every other account. Sits right next to Profile 2.
     private func studioProfile3Pill(for tab: BrowserTab?) -> some View {
         let on = tab?.profile3 == true
@@ -773,14 +782,14 @@ struct BrowserPane: View {
                  : "Use the separate Profile 3 account for this tab (keeps your own accounts untouched).")
     }
 
-    /// "Profile 4" profile: this tab uses the Profile 4 business's own sign-ins (Cloudflare, email),
+    /// "Profile 4" profile: this tab uses its own sign-ins,
     /// kept apart from every other account. Sits right next to Profile 3.
     @ViewBuilder
     private func studioProfile4Pill(for tab: BrowserTab?) -> some View {
         let on = tab?.profile4 == true
         let helpText = on
             ? "Profile 4 is on for this tab — click to use your main account"
-            : "Use the separate Profile 4 profile for this tab (its own cookies and sign-ins)."
+            : "Use the separate Profile 4 for this tab (its own cookies and sign-ins)."
         ViewThatFits(in: .horizontal) {
             Button { model.setProfile4(!on, for: tabID) } label: {
                 HStack(spacing: 4) {

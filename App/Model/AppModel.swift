@@ -164,6 +164,31 @@ final class AppModel {
         didSet { UserDefaults.standard.set(compactMailSidebar, forKey: "layout.compactMailSidebar") }
     }
 
+    /// Active Gmail-style category filter for Mail Inbox views. Defaults to Primary so promotions
+    /// and bulk mail stay out of the main inbox without touching any other saved preferences.
+    var mailCategory: MailCategory = MailCategory(rawValue: UserDefaults.standard.string(forKey: "mail.categoryFilter") ?? "") ?? .primary {
+        didSet {
+            guard oldValue != mailCategory else { return }
+            UserDefaults.standard.set(mailCategory.rawValue, forKey: "mail.categoryFilter")
+            if isMailInboxFilter { reloadChats(clearSelectionIfStill: selectedChatID) }
+        }
+    }
+
+    /// True when the active filter is a Mail Inbox view (All Inboxes, INBOX folder, or a mail account).
+    var isMailInboxFilter: Bool {
+        switch filter {
+        case .mail:
+            return true
+        case .mailbox(_, let folder):
+            return folder == "INBOX"
+        case .account(let id):
+            guard let net = account(id)?.network else { return false }
+            return net == "gmail" || net == "imap"
+        default:
+            return false
+        }
+    }
+
     /// Work Mode: only work chats count and notify; personal notifications are held for a digest.
     var workMode = false {
         didSet {
@@ -399,6 +424,7 @@ final class AppModel {
         chatsLoadGen &+= 1
         let gen = chatsLoadGen
         let currentFilter = filter
+        let activeMailCategory = isMailInboxFilter ? mailCategory : .all
         let limit = chatLimit
         let workOnly = workMode
         if !currentFilter.isChatFilter {
@@ -408,7 +434,7 @@ final class AppModel {
         }
         Task { @MainActor [weak self] in
             let (next, summary) = await db.read { d in
-                (d.chats(filter: currentFilter, limit: limit), d.badgeSummary(workOnly: workOnly))
+                (d.chats(filter: currentFilter, mailCategory: activeMailCategory, limit: limit), d.badgeSummary(workOnly: workOnly))
             }
             guard let self, self.chatsLoadGen == gen else { return }
             if self.chats != next { self.chats = next }
@@ -514,7 +540,9 @@ final class AppModel {
             }
             guard let self else { return }
             self.loadingOlder = false
-            guard self.messagesLoadGen == gen, self.selectedChatID == id else { return }
+            guard self.selectedChatID == id else { return }
+            // The chat was read again meanwhile: ask again, or the spinner at the top would wait for ever.
+            guard self.messagesLoadGen == gen else { self.loadOlder(); return }
             let (older, quotes, infos) = result
             self.hasOlderMessages = older.count >= 150
             if !older.isEmpty {

@@ -99,12 +99,25 @@ struct ShrinkPlan: Equatable {
 }
 
 enum ShrinkText {
-    /// "412 MB", "9.6 MB", "840 KB": the same numbers Finder shows.
-    static func size(_ bytes: Int64) -> String {
+    private static let lock = NSLock()
+    private static let kbFormatter: ByteCountFormatter = {
         let f = ByteCountFormatter()
         f.countStyle = .file
-        f.allowedUnits = bytes < 1_000_000 ? [.useKB] : [.useMB, .useGB]
-        return f.string(fromByteCount: bytes)
+        f.allowedUnits = [.useKB]
+        return f
+    }()
+    private static let mbFormatter: ByteCountFormatter = {
+        let f = ByteCountFormatter()
+        f.countStyle = .file
+        f.allowedUnits = [.useMB, .useGB]
+        return f
+    }()
+
+    /// "412 MB", "9.6 MB", "840 KB": the same numbers Finder shows.
+    static func size(_ bytes: Int64) -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return (bytes < 1_000_000 ? kbFormatter : mbFormatter).string(fromByteCount: bytes)
     }
 
     /// "98% smaller". Nil when it isn't really smaller.

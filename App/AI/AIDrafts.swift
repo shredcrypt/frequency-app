@@ -104,7 +104,7 @@ final class AIDrafts {
         }
     }
 
-    /// Pausing hides the cards into Pending (like Signal Overlay); new messages go there quietly.
+    /// Pausing hides the cards into Pending; new messages go there quietly.
     func pause(_ until: Date?) {
         pausedUntil = until
         UserDefaults.standard.set(until?.timeIntervalSince1970 ?? 0, forKey: "ai.pausedUntil")
@@ -546,6 +546,7 @@ final class AIDrafts {
     /// trigger: why, when it isn't a press (the engine lets drafts you asked for, "opened" included, go
     /// ahead of ones started by themselves).
     func regenerate(_ chatID: Int64, force: Bool = true, tone: AITone? = nil, currentDraft: String? = nil, trigger: String? = nil, fromCard: Bool = false) {
+        if PracticeChats.isMine(chatID) { return PracticeChats.redraft(chatID, tone: tone) }
         guard chatID > 0 else { return } // test card
         if force { checkedChatTS.removeValue(forKey: chatID) }
         presses += 1
@@ -971,7 +972,7 @@ struct AIOptionStrip: View {
 }
 
 
-/// System-wide hotkey (Carbon; no Accessibility permission needed). Same approach as Signal Overlay.
+/// System-wide hotkey (Carbon; no Accessibility permission needed).
 @MainActor
 final class AIHotKey {
     private var ref: EventHotKeyRef?

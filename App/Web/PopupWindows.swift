@@ -277,7 +277,16 @@ private struct PopupWindowView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
 
-                if !hasBanner, BrowserPasswordStore.enabled,
+                if !hasBanner, webView.configuration.websiteDataStore.isPersistent,
+                   let otp = model.otpOffer, otp.tabID == popupID, !otp.candidates.isEmpty {
+                    BrowserOTPPopup(
+                        offer: otp,
+                        scale: model.pageScale(for: popupID),
+                        choose: { candidate in model.useMailOTP(candidate, for: otp) },
+                        useSystem: otp.canFallbackToSystem ? { model.useSystemOTP(for: otp) } : nil
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if !hasBanner, BrowserPasswordStore.enabled,
                    let offer = model.loginOffer, offer.tabID == popupID {
                     let saved = offer.logins.isEmpty ? BrowserPasswordStore.matches(offer.site, profile: model.profile(for: popupID)) : offer.logins
                     if !saved.isEmpty {

@@ -34,48 +34,53 @@ enum LayoutMode: String, CaseIterable, Identifiable {
     }
 }
 
-/// Always-visible layout buttons for the bottom of every sidebar, including compact's narrow column.
+/// Always-visible layout buttons for the bottom of every sidebar, adapting cleanly to narrow widths
+/// (full labels -> short labels -> icons only) so the sidebar never clips horizontally.
 struct LayoutSwitcher: View {
     @Environment(AppModel.self) private var model
     var compact = false
 
+    private enum LabelStyle { case full, short, iconOnly }
+
     var body: some View {
-        Group {
-            if compact {
-                ViewThatFits(in: .horizontal) {
-                    switcherRow(iconOnly: false)
-                    switcherRow(iconOnly: true)
-                }
-            } else {
-                switcherRow(iconOnly: false)
+        ViewThatFits(in: .horizontal) {
+            if !compact {
+                switcherRow(style: .full)
             }
+            switcherRow(style: .short)
+            switcherRow(style: .iconOnly)
         }
+        .frame(maxWidth: .infinity, alignment: .center)
         .accessibilityLabel("Layout")
     }
 
-    private func switcherRow(iconOnly: Bool) -> some View {
-        HStack(spacing: compact ? 2 : 4) {
+    private func switcherRow(style: LabelStyle) -> some View {
+        let isCompactRow = compact || style != .full
+        let lang = AppLanguageManager.shared
+        return HStack(spacing: isCompactRow ? 2 : 4) {
             ForEach(LayoutMode.allCases) { mode in
+                let fullTitle = lang.tr(mode.title)
+                let label = lang.tr(style == .full ? mode.title : mode.shortTitle)
                 Button { model.layoutMode = mode } label: {
-                    HStack(spacing: compact ? 3 : 4) {
+                    HStack(spacing: isCompactRow ? 3 : 4) {
                         Image(systemName: mode.symbol)
-                            .font(.system(size: iconOnly ? 11 : (compact ? 9.5 : 10.5)))
-                        if !iconOnly {
-                            Text(compact ? mode.shortTitle : mode.title)
-                                .font(.system(size: compact ? 10.5 : 11, weight: .medium))
+                            .font(.system(size: style == .iconOnly ? 11 : (isCompactRow ? 9.5 : 10.5)))
+                        if style != .iconOnly {
+                            Text(label)
+                                .font(.system(size: isCompactRow ? 10.5 : 11, weight: .medium))
                                 .lineLimit(1)
                         }
                     }
                     .fixedSize()
-                    .padding(.horizontal, iconOnly ? 7 : (compact ? 5 : 6))
-                    .padding(.vertical, iconOnly ? 4 : 3.5)
+                    .padding(.horizontal, style == .iconOnly ? 7 : (isCompactRow ? 5 : 6))
+                    .padding(.vertical, style == .iconOnly ? 4 : 3.5)
                     .background(model.layoutMode == mode ? Color.accentColor.opacity(0.16) : Color.clear,
                                 in: RoundedRectangle(cornerRadius: 5))
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(model.layoutMode == mode ? Color.accentColor : .secondary)
-                .help("\(mode.title) layout")
+                .help(String(format: lang.tr("%@ layout"), fullTitle))
             }
         }
     }

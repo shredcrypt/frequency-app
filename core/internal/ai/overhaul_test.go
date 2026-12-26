@@ -826,7 +826,7 @@ func TestToneRewriteRejectsUnchangedCurrentDraft(t *testing.T) {
 	if d.Text != "glad he survived lol" {
 		t.Fatalf("tone rewrite returned unchanged/wrong draft %q", d.Text)
 	}
-	// Checker prompt must explicitly evaluate opening_act and tone rewrite profile4.
+	// Checker prompt must explicitly evaluate opening_act and tone rewrite compliance.
 	msgs := checkMessages(in, in.Now, []candidate{{text: orig, model: "m"}})
 	if !strings.Contains(msgs[0]["content"], "opening_act") {
 		t.Fatalf("checkMessages system prompt missing opening_act: %s", msgs[0]["content"])
@@ -1377,7 +1377,7 @@ func TestFindEchoCatchesRepeatedTwoWordOpenerInLongStretch(t *testing.T) {
 	base := time.Date(2026, 12, 21, 8, 0, 0, 0, time.UTC)
 	hist := []Msg{
 		{FromMe: false, Text: "good morning sunshine", At: base},
-		{FromMe: true, Text: "good morning handsome", At: base.Add(2 * time.Minute)},
+		{FromMe: true, Text: "good morning you", At: base.Add(2 * time.Minute)},
 	}
 	// Add 26 more messages in the same stretch so the opener is far beyond the last 6 FromMe msgs.
 	for i := 0; i < 13; i++ {

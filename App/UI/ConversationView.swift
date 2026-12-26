@@ -8,66 +8,103 @@ struct ConversationView: View {
     var overrideMessages: [MessageRow]? = nil
     var isSecondarySplit = false
 
+    @State private var topFollower = TopFollower()
+
+    /// The parts under the chat's name. They keep their identity when the message box moves, so the text you
+    /// typed, the cursor and the keyboard stay where they are.
+    private enum Part { case messages, typing, box }
+
     var body: some View {
-        let studioChrome = StudioMode.shared.showChrome
-        let activeMessages = overrideMessages ?? model.messages
+        let boxAtTop = MessageBoxPlace.shared.atTop
         VStack(spacing: 0) {
-            if studioChrome || model.tabsMode || chat.network == "fanvue" || chat.network == "whatsapp" { ChatHeaderBar(chat: chat); Divider() }
-            ScrollViewReader { proxy in
-                ScrollView {
-                  VStack(spacing: 0) {
-                    LazyVStack(spacing: studioChrome ? 1 : 2) {
-                        if overrideMessages == nil && model.hasOlderMessages {
-                            ProgressView().controlSize(.small).padding(8)
-                                .onAppear { model.loadOlder() }
-                        }
-                        let lastMine = activeMessages.last(where: \.isFromMe)?.id
-                        let inListByRemote: [String: MessageRow] = {
-                            guard activeMessages.contains(where: { r in
-                                guard let reply = r.replyTo else { return false }
-                                return !reply.isEmpty
-                            }) else { return [:] }
-                            var map: [String: MessageRow] = [:]
-                            map.reserveCapacity(activeMessages.count)
-                            for item in activeMessages {
-                                if let rid = item.remoteID, !rid.isEmpty {
-                                    map[rid] = item
-                                }
-                            }
-                            return map
-                        }()
-                        ForEach(Array(activeMessages.enumerated()), id: \.element.id) { i, m in
-                            let prev = i > 0 ? activeMessages[i - 1] : nil
-                            let showHeader = prev == nil || m.ts - prev!.ts > 30 * 60 * 1000
-                            let sameSenderTight = studioChrome && !showHeader && prev?.isFromMe == m.isFromMe && (m.ts - (prev?.ts ?? 0)) < 180_000
-                            let preResolvedQuote: MessageRow? = {
-                                guard let r = m.replyTo, !r.isEmpty else { return nil }
-                                return inListByRemote[r] ?? model.quotedByRemote[r]
-                            }()
-                            if showHeader {
-                                Text(TimeFormat.header(m.ts))
-                                    .font(.app(11)).foregroundStyle(.secondary).padding(.top, 10).padding(.bottom, 4)
-                            }
-                            MessageBubble(message: m, chat: chat, showSender: chat.kind == "group" && !m.isFromMe && prev?.senderName != m.senderName,
-                                          isLastMine: m.id == lastMine, resolvedQuote: preResolvedQuote)
-                                .padding(.top, studioChrome && !showHeader ? (sameSenderTight ? 0 : 6) : 0)
-                                .id(m.id)
-                        }
+            if StudioMode.shared.showChrome || model.tabsMode || chat.network == "fanvue" || chat.network == "whatsapp" { ChatHeaderBar(chat: chat); Divider() }
+            ForEach(boxAtTop ? [Part.box, .typing, .messages] : [.messages, .typing, .box], id: \.self) { part in
+                switch part {
+                case .messages: messageList(newestFirst: boxAtTop)
+                case .typing: ConversationTypingBar(chat: chat, underBox: boxAtTop)
+                case .box:
+                    VStack(spacing: 0) {
+                        if !boxAtTop { Divider() }
+                        ComposerView(chat: chat, isSecondarySplit: isSecondarySplit)
+                        if boxAtTop { Divider() }
                     }
-                    .padding(.horizontal, 14).padding(.vertical, 10)
-                    NewestInView.End()
-                  }
                 }
-                // The draft bar, "typing…" and the box below shrink this list; the newest message stays in view.
-                .modifier(NewestInView(proxy: proxy, newestID: activeMessages.last?.id))
             }
-            ConversationTypingBar(chat: chat)
-            Divider()
-            ComposerView(chat: chat, isSecondarySplit: isSecondarySplit)
         }
         .modifier(FileDropModifier(chatID: chat.id))
         .navigationTitle(Snooper.windowTitle(chat.title))
         .navigationSubtitle(Snooper.shared.on ? "" : Networks.name(chat.network) + (chat.space == "work" ? " · Work" : ""))
+    }
+
+    private func messageList(newestFirst: Bool) -> some View {
+        let activeMessages = overrideMessages ?? model.messages
+        return ScrollViewReader { proxy in
+            if newestFirst {
+                ScrollView {
+                    rows(activeMessages, newestFirst: true)
+                        .padding(.horizontal, 14).padding(.bottom, 10)
+                        .background(NewestAtTop.Watcher(follower: topFollower))
+                }
+                .modifier(NewestAtTop(proxy: proxy, newest: activeMessages.last?.id, follower: topFollower))
+            } else {
+                ScrollView {
+                    rows(activeMessages, newestFirst: false)
+                        .padding(.horizontal, 14).padding(.top, 10)
+                        .background(NewestInView.Watcher())
+                }
+                // The draft bar, "typing…" and the box below shrink this list; the newest message stays in view.
+                .modifier(NewestInView(proxy: proxy, messages: activeMessages))
+            }
+        }
+    }
+
+    /// Shown while older messages load: above the oldest message, wherever that is.
+    @ViewBuilder private var olderSpinner: some View {
+        if overrideMessages == nil && model.hasOlderMessages {
+            ProgressView().controlSize(.small).padding(8)
+                .onAppear { model.loadOlder() }
+        }
+    }
+
+    private func rows(_ activeMessages: [MessageRow], newestFirst: Bool) -> some View {
+        let studioChrome = StudioMode.shared.showChrome
+        let drawn = ChatOrder.drawn(activeMessages, newestFirst: newestFirst)
+        return LazyVStack(spacing: studioChrome ? 1 : 2) {
+            if !newestFirst { olderSpinner }
+            let lastMine = activeMessages.last(where: \.isFromMe)?.id
+            let inListByRemote: [String: MessageRow] = {
+                guard activeMessages.contains(where: { r in
+                    guard let reply = r.replyTo else { return false }
+                    return !reply.isEmpty
+                }) else { return [:] }
+                var map: [String: MessageRow] = [:]
+                map.reserveCapacity(activeMessages.count)
+                for item in activeMessages {
+                    if let rid = item.remoteID, !rid.isEmpty {
+                        map[rid] = item
+                    }
+                }
+                return map
+            }()
+            ForEach(Array(drawn.enumerated()), id: \.element.id) { i, m in
+                let above = i > 0 ? drawn[i - 1] : nil
+                let showHeader = ChatOrder.startsBlock(m.ts, above: above?.ts)
+                let sameSenderTight = studioChrome && !showHeader && above?.isFromMe == m.isFromMe && abs(m.ts - (above?.ts ?? 0)) < 180_000
+                let preResolvedQuote: MessageRow? = {
+                    guard let r = m.replyTo, !r.isEmpty else { return nil }
+                    return inListByRemote[r] ?? model.quotedByRemote[r]
+                }()
+                if showHeader {
+                    Text(TimeFormat.header(m.ts))
+                        .font(.app(11)).foregroundStyle(.secondary).padding(.top, newestFirst && i == 0 ? 0 : 10).padding(.bottom, 4)
+                }
+                MessageBubble(message: m, chat: chat, showSender: chat.kind == "group" && !m.isFromMe && above?.senderName != m.senderName,
+                              isLastMine: m.id == lastMine, resolvedQuote: preResolvedQuote)
+                    .padding(.top, studioChrome && !showHeader ? (sameSenderTight ? 0 : 6) : 0)
+                    .messageRow(m.id, newest: !newestFirst && i == drawn.count - 1, space: 10)
+            }
+            if newestFirst { olderSpinner }
+        }
     }
 }
 
@@ -75,16 +112,32 @@ struct ConversationView: View {
 private struct ConversationTypingBar: View {
     @Environment(AppModel.self) private var model
     let chat: ChatRow
+    /// Between the box at the top and the newest message: its line is always kept free, so the messages you are
+    /// reading don't go down and up each time somebody starts and stops typing.
+    let underBox: Bool
 
     var body: some View {
+        if underBox {
+            ZStack { typing; preparing }
+                .frame(height: 22)
+        } else {
+            preparing.padding(.bottom, 4)
+            typing.padding(.bottom, 4)
+        }
+    }
+
+    @ViewBuilder private var preparing: some View {
         if let name = model.preparingFile[chat.id] {
             HStack(spacing: 6) {
                 Spacer()
                 ProgressView().controlSize(.mini)
                 Text("Getting \(name) ready…").font(.app(11)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             }
-            .padding(.horizontal, 18).padding(.bottom, 4)
+            .padding(.horizontal, 18)
         }
+    }
+
+    @ViewBuilder private var typing: some View {
         if let who = model.typing[chat.id] {
             HStack(spacing: 6) {
                 TypingDots()
@@ -92,7 +145,7 @@ private struct ConversationTypingBar: View {
                     .font(.app(11)).foregroundStyle(.secondary).snooped(9)
                 Spacer()
             }
-            .padding(.horizontal, 18).padding(.bottom, 4)
+            .padding(.horizontal, 18)
             .transition(.opacity)
         }
     }

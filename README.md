@@ -63,12 +63,25 @@ Never ask the person to paste passwords or keys into a chat. They type them into
 
 3. **AI reply drafts** (optional): paste a free OpenRouter key in **Settings → AI**. Drafts are never sent by themselves.
 
+**Good to know**
+
+- Bookmarks: **Settings → Browser** imports them from Chrome or Safari. Doing it again adds only what is new.
+- Language: **Settings → Layout**, English or 繁體中文 (Traditional Chinese).
+- The message box can sit at the top of a chat instead of the bottom: **Settings → Chat**, or ⌥⌘B.
+- What an AI tool may do on websites through Frequency: **Settings → AI on Websites**.
+
 The browser has your main profile plus Profile 2, 3 and 4. Each keeps its own sign-ins, so you can use several accounts of
 one site at the same time.
 
 **The iPhone app** in `Phone/` is not part of this setup. It needs a relay server of your own, and none is included.
 
 ## Updating
+
+When a newer version is on GitHub, Frequency shows a card with **Update & Restart**. One press downloads it, builds it (a few
+minutes; you can keep working) and restarts Frequency with your tabs back. It looks at most every 15 minutes, when you
+switch to Frequency. It never overwrites your own changes: if you edited the code, or aren't on `main`, it stops and says so.
+
+By hand, and **once if your copy is from before 26 December 2026** (it doesn't have that button yet):
 
 ```
 cd ~/Frequency

@@ -4,16 +4,26 @@ import ImageIO
 
 /// Tiny site icons for tabs. Icons are fetched from the site itself (never a third-party favicon
 /// service), kept only in memory, and capped so this cannot grow with browsing history.
+///
+/// Each host has its own `@Observable` slot so when one favicon arrives, only views displaying
+/// that exact host re-render (O(1)) instead of invalidating every tab and bookmark tile (O(N)).
 @MainActor
-final class BrowserFaviconStore: ObservableObject {
+final class BrowserFaviconStore {
     static let shared = BrowserFaviconStore()
 
-    @Published private var images: [String: NSImage] = [:]
+    @MainActor
+    @Observable
+    final class Slot {
+        var image: NSImage?
+    }
+
+    private var slots: [String: Slot] = [:]
     private var hrefs: [String: String] = [:]
     private var order: [String] = []
     private var loading: Set<String> = []
     private var failed: Set<String> = []
     private let limit = 80
+    private let maxSlots = 250
     private let maxFailureCache = 250
     private let maxIconBytes = 2_000_000
     private nonisolated static let maxPixelSize = 64
@@ -27,25 +37,40 @@ final class BrowserFaviconStore: ObservableObject {
 
     private init() {}
 
-    func image(for host: String) -> NSImage? { images[Self.key(host)] }
+    func image(for host: String) -> NSImage? {
+        let key = Self.key(host)
+        guard !key.isEmpty else { return nil }
+        return slot(for: key).image
+    }
+
+    private func slot(for key: String) -> Slot {
+        if let existing = slots[key] { return existing }
+        if slots.count >= maxSlots {
+            // Prune empty slots that are not currently loading so memory stays bounded.
+            slots = slots.filter { $0.value.image != nil || loading.contains($0.key) }
+        }
+        let created = Slot()
+        slots[key] = created
+        return created
+    }
 
     /// The page told us which icon it uses. Try that first; `/favicon.ico` is the fallback.
     func remember(host: String, href: String) {
         let key = Self.key(host)
         guard !key.isEmpty, !href.isEmpty else { return }
         if hrefs[key] != href {
-            if hrefs.count >= maxFailureCache && images[key] == nil {
-                hrefs = hrefs.filter { images[$0.key] != nil }
+            if hrefs.count >= maxFailureCache && slots[key]?.image == nil {
+                hrefs = hrefs.filter { slots[$0.key]?.image != nil }
             }
             hrefs[key] = href
             failed.remove(key)
         }
-        if images[key] == nil { Task { await load(host: key) } }
+        if slots[key]?.image == nil { Task { await load(host: key) } }
     }
 
     func load(host: String) async {
         let key = Self.key(host)
-        guard !key.isEmpty, images[key] == nil, !loading.contains(key), !failed.contains(key) else { return }
+        guard !key.isEmpty, slots[key]?.image == nil, !loading.contains(key), !failed.contains(key) else { return }
         loading.insert(key)
         defer { loading.remove(key) }
 
@@ -112,15 +137,16 @@ final class BrowserFaviconStore: ObservableObject {
         return downsampled
     }
 
-    private func store(_ image: NSImage, for key: String) {
+    func store(_ image: NSImage, for key: String) {
         if let idx = order.firstIndex(of: key) {
             order.remove(at: idx)
         }
         order.append(key)
-        images[key] = image
+        slot(for: key).image = image
         while order.count > limit {
             let old = order.removeFirst()
-            images[old] = nil
+            slots[old]?.image = nil
+            slots.removeValue(forKey: old)
             hrefs[old] = nil
         }
     }
