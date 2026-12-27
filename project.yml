@@ -236,6 +236,8 @@ targets:
       - path: App/Agent/InstagramSight.swift
       - path: App/Agent/AgentSummary.swift
       - path: App/Browser/AutoFillLogic.swift
+      - path: App/Browser/BrowserFormRelay.swift
+      - path: App/Browser/BrowserSaveCapture.swift
       - path: App/Model/SendErrorText.swift
       - path: App/Model/SendProgressText.swift
       - path: App/Model/WhatsAppPhone.swift
@@ -248,6 +250,7 @@ targets:
       - path: App/Clean/CleanForensics.swift
       - path: App/Clean/CleanMetadata.swift
       - path: App/Support/UpdateLogic.swift
+      - path: App/Support/UpdateGit.swift
       - path: App/Stream/StreamPlaybackPolicy.swift
     settings:
       base:

@@ -79,13 +79,19 @@ one site at the same time.
 
 When a newer version is on GitHub, Frequency shows a card with **Update & Restart**. One press downloads it, builds it (a few
 minutes; you can keep working) and restarts Frequency with your tabs back. It looks at most every 15 minutes, when you
-switch to Frequency. It never overwrites your own changes: if you edited the code, or aren't on `main`, it stops and says so.
+switch to Frequency.
 
-By hand, and **once if your copy is from before 26 December 2026** (it doesn't have that button yet):
+**If you changed the code yourself, you still get updates, and your changes stay.** The update is combined with them,
+whether you committed them or not, on any branch. If both changed the same lines, nothing is touched: the card names the
+files and has a button that copies a message for your AI tool, which can combine the two. Before each such update your
+exact state is also kept in git, under `refs/frequency/before-update/`.
+
+By hand, and **once if your copy is from before 28 December 2026** (its button stops when you changed the code):
 
 ```
 cd ~/Frequency
-git pull
+git fetch https://github.com/shredcrypt/frequency-mac.git main
+git merge --autostash FETCH_HEAD
 ./setup.sh
 ```
 

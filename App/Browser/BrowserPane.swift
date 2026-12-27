@@ -142,10 +142,6 @@ struct BrowserPane: View {
                                 }
                                 .buttonStyle(.borderless)
                             }
-                        } else if let bad = downloads.items.first, bad.state == .failed {
-                            banner(symbol: "exclamationmark.triangle", text: bad.text) {
-                                Button("OK") { downloads.dismiss(bad.id) }.buttonStyle(.borderless)
-                            }
                         } else if let offer = model.saveOffer, offer.tabID == tabID {
                             banner(symbol: "key", text: "Save this login for \(BrowserPasswordStore.normalize(offer.site))?\nEmail: \(offer.username)") {
                                 HStack(spacing: 8) {
@@ -158,6 +154,10 @@ struct BrowserPane: View {
                                     Button("Save") { model.answerSaveOffer(offer.id, save: true) }
                                         .buttonStyle(.borderedProminent)
                                 }
+                            }
+                        } else if let bad = downloads.items.first, bad.state == .failed {
+                            banner(symbol: "exclamationmark.triangle", text: bad.text) {
+                                Button("OK") { downloads.dismiss(bad.id) }.buttonStyle(.borderless)
                             }
                         }
                         Spacer(minLength: 0)

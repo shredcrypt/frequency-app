@@ -9,6 +9,8 @@ import SwiftUI
 /// `--check-restart`: the top-right button with nothing parked closes and reopens the same copy at once.
 /// `--check-quiet-build -appUpdate.repoPath <made-up folder>`: a rebuild note there runs that folder's
 /// scripts/install.sh with no card; its failure (FAIL in the note) is shown.
+/// `--check-github-update`: a made-up copy with its own edits gets the card, keeps the edits when Update &
+/// Restart is pressed, and a clash changes nothing and says so. All in a throwaway folder; GitHub isn't asked.
 @MainActor
 enum UpdateCheck {
     static func runIfAsked() {
@@ -21,6 +23,7 @@ enum UpdateCheck {
         if args.contains("--check-restart") { Task { await pressRestart() } }
         if args.contains("--check-restart-after") { Task { await afterRestart() } }
         if args.contains("--check-quiet-build") { Task { await quietBuild() } }
+        if args.contains("--check-github-update") { Task { await gitHubUpdate() } }
     }
 
     private static func hideWindows() {
@@ -135,6 +138,56 @@ enum UpdateCheck {
         log("a failed build says why", u.problem?.contains("error: made-up") == true, u.problem ?? "no card")
         try? await Task.sleep(for: .seconds(2))
         log("a failed build isn't repeated", runs() == 2, "runs=\(runs())")
+        await finish()
+    }
+
+    private static func gitHubUpdate() async {
+        hideWindows()
+        let u = AppUpdate.shared
+        for _ in 0..<50 where !u.startupCheckDone { try? await Task.sleep(for: .milliseconds(100)) }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("github-update-\(UUID().uuidString)")
+        let hub = root.appendingPathComponent("hub"), mine = root.appendingPathComponent("mine")
+        func write(_ name: String, _ text: String, _ at: URL) {
+            let file = at.appendingPathComponent(name)
+            try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? text.write(to: file, atomically: true, encoding: .utf8)
+        }
+        func read(_ name: String) -> String { (try? String(contentsOf: mine.appendingPathComponent(name), encoding: .utf8)) ?? "" }
+        func git(_ args: [String], _ at: URL) { _ = UpdateGit.run(["-c", "user.name=Ann", "-c", "user.email=ann@example.test"] + args, in: at, timeout: 20) }
+        func publish(_ text: String) { write("a.txt", text, hub); git(["add", "-A"], hub); git(["commit", "-qm", "update"], hub) }
+        func offered() async -> Bool {
+            u.checkGitHubIfDue(force: true)
+            for _ in 0..<60 where u.remoteUpdate == nil { try? await Task.sleep(for: .milliseconds(100)) }
+            return u.remoteUpdate != nil && u.showsCard
+        }
+        write("scripts/install.sh", "echo ran >> ran.txt; echo 'error: made-up'; exit 1\n", hub)
+        git(["init", "-qb", "main"], hub)
+        publish("top\n1\n2\n3\n4\nend\n")
+        git(["clone", "-q", hub.path, mine.path], root)
+        // This made-up copy reads the folder next to it instead of GitHub.
+        git(["config", "url.\(hub.path).insteadOf", "https://github.com/\(UpdateLogic.updateSource).git"], mine)
+        UserDefaults.standard.set(mine.path, forKey: "appUpdate.repoPath")
+        u.usesMadeUpCopy = true
+        write("a.txt", "top\n1\n2\n3\n4\nmy end\n", mine)
+        publish("new top\n1\n2\n3\n4\nend\n")
+        log("offered to a copy with its own changes", await offered(), "card=\(u.showsCard)")
+        shot("github")
+        u.updateFromGitHub()
+        for _ in 0..<150 where u.problem == nil { try? await Task.sleep(for: .milliseconds(100)) }
+        log("update and own changes are both there", read("a.txt") == "new top\n1\n2\n3\n4\nmy end\n", "built=\(read("ran.txt") == "ran\n")")
+        log("a build that fails says it was combined", u.problem?.contains("your own changes") == true && u.canRetryBuild, u.problem ?? "no card")
+        u.dismissOutcome()
+        publish("top again\n1\n2\n3\n4\ntheir end\n")
+        let again = await offered()
+        u.updateFromGitHub()
+        for _ in 0..<150 where u.problem == nil { try? await Task.sleep(for: .milliseconds(100)) }
+        log("a clash changes nothing and says so",
+            again && read("a.txt") == "new top\n1\n2\n3\n4\nmy end\n" && u.problem?.contains("a.txt") == true && u.messageForAI?.contains(mine.path) == true,
+            u.problem ?? "no card")
+        shot("github-clash")
+        u.usesMadeUpCopy = false
+        UserDefaults.standard.removeObject(forKey: "appUpdate.repoPath")
+        try? FileManager.default.removeItem(at: root)
         await finish()
     }
 

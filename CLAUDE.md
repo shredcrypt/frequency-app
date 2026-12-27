@@ -44,10 +44,13 @@ go test -tags "libsqlite3 sqlite_fts5" ./internal/...
   app.log, and a card either way). Quitting normally installs it too. Checks: `--check-update`, `--check-update-refuse`,
   `--check-update-quit` then `--check-update-after` (park a newer FrequencyTest first). Never copy over a running app.
 
-- **GitHub updates.** `AppUpdate.checkGitHubIfDue` asks `origin/main` at most every 15 minutes, when Frequency comes to the front.
-  "Update & Restart" does a fast-forward pull, builds out of sight and restarts. It refuses when tracked files have
-  edits or the branch isn't `main`, so building must never change a tracked file (version numbers come from build settings,
-  not from edits to `Info.plist`). Everything pushed to `main` reaches the person this way: push only what is tested.
+- **GitHub updates.** `AppUpdate.checkGitHubIfDue` asks the `main` of `UpdateLogic.updateSource` at most every 15 minutes, when Frequency comes to the front.
+  "Update & Restart" merges it with the person's own commits and edits (`UpdateGit.swift`), builds out of sight and restarts.
+  The merge is tried out first; a clash changes nothing and the card copies a message for an AI tool. Building must never
+  change a tracked file (version numbers come from build settings, not from edits to `Info.plist`), or it would look like
+  the person's own change. Checks: `UpdateGitTests`, `--check-github-update`. Everything pushed to `main` reaches the person this way: push only what is tested.
+- **Saving logins.** `BrowserSaveCapture.swift` notices a sign-in. Every one either asks "Save this login?" or logs
+  `browser passwords: didn't ask to save a login (<why>)`. Check: `--check-save-login <folder>`.
 - **Languages.** Words in the app go through `AppLanguageManager.shared.tr("…")`. Add every new one to both
   `App/en.lproj/Localizable.strings` and `App/zh-Hant.lproj/Localizable.strings`, with the same `%@` places.
 - **Message box place.** It can be at the bottom (normal) or the top (`MessageBoxPlace`, ⌥⌘B). Try chat changes in both.

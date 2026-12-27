@@ -31,6 +31,10 @@ struct UpdateCard: View {
                 }
             } else if let problem = update.problem {
                 row(icon: "exclamationmark.triangle.fill", tint: .orange, text: problem) {
+                    if update.messageForAI != nil {
+                        Button(lang.tr(update.copiedForAI ? "Copied" : "Copy Message for Your AI")) { update.copyMessageForAI() }
+                            .buttonStyle(.borderedProminent).controlSize(.small)
+                    }
                     if update.canRetryBuild {
                         Button(lang.tr("Try Again")) { update.retryBuild() }
                             .buttonStyle(.borderedProminent).controlSize(.small)

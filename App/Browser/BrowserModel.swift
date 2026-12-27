@@ -37,7 +37,8 @@ struct BrowserOTPOffer: Identifiable {
 /// A username and password a page just submitted. Nothing is stored until you press Save.
 struct BrowserSaveOffer: Identifiable {
     let id = UUID()
-    let tabID: String
+    /// Changes when a sign-in window closes itself: the question moves to the page that opened it.
+    var tabID: String
     let site: String
     let username: String
     let password: String
@@ -128,6 +129,9 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
     /// Nothing is written to Keychain until you press Save.
     var loginOffer: BrowserLoginOffer?
     var saveOffer: BrowserSaveOffer?
+    /// The name typed on the first step of a sign-in, for the password step on the next page.
+    /// By tab, in memory only, for ten minutes.
+    @ObservationIgnored private var firstStepNames: [String: (name: String, at: Date)] = [:]
     /// Recent verification codes extracted from Frequency Mail for a focused one-time-code box.
     var otpOffer: BrowserOTPOffer?
     @ObservationIgnored private var otpLookupGen = 0
@@ -148,6 +152,8 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
     @ObservationIgnored private let windowOwners = NSMapTable<WKWebView, NSString>.weakToStrongObjects()
     /// Pop-up windows keyed weakly so Touch ID-gated autofill can target pop-ups as well as tabs.
     @ObservationIgnored private var popupViews: [String: WeakWebView] = [:]
+    /// The sign-in windows open right now, for checks.
+    var openPopups: [String: WKWebView] { popupViews.compactMapValues(\.view) }
     @ObservationIgnored private var viewToPopup: [ObjectIdentifier: String] = [:]
     private struct WeakWebView { weak var view: WKWebView? }
     @ObservationIgnored private var views: [String: WKWebView] = [:]
@@ -844,7 +850,10 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         case "focus", "code":
             // Private pages get no AutoFill at all: not Frequency's list, not Apple's.
             guard !isPrivateTarget(targetID, webView: webView) else {
+                // Only this page's: a question about a login on another page stays.
+                let kept = saveOffer?.tabID == targetID ? nil : saveOffer
                 clearPasswordOffers()
+                saveOffer = kept
                 return
             }
             guard let site = body["site"] as? String,
@@ -916,32 +925,14 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
             if hadOTPOffer {
                 AppLog.write("browser otp: Frequency Mail code list closed (click elsewhere on the page)")
             }
+        case "username":
+            guard BrowserPasswordStore.enabled, !isPrivateTarget(targetID, webView: webView),
+                  let name = body["username"] as? String, !name.isEmpty else { return }
+            firstStepNames[targetID] = (name, Date())
+        case "saveSkipped":
+            AppLog.write("browser passwords: didn't ask to save a login (it was filled in, not typed)")
         case "submit":
-            guard BrowserPasswordStore.enabled, !isPrivateTarget(targetID, webView: webView) else {
-                clearPasswordOffers()
-                return
-            }
-            guard let site = body["site"] as? String,
-                  let username = body["username"] as? String,
-                  let password = body["password"] as? String,
-                  !username.isEmpty, !password.isEmpty else { return }
-            // "Never save a login for this website" wins over the normal save card.
-            let address = webView.url?.absoluteString ?? site
-            if BrowserSitePolicy.neverSaveMatches(address: address, list: neverSaveHosts) {
-                loginOffer = nil
-                clearOTPOffer()
-                saveOffer = nil
-                AppLog.write("browser passwords: no save offer on this site (it is on the never-save list)")
-                return
-            }
-            loginOffer = nil
-            clearOTPOffer()
-            let alreadySaved = BrowserPasswordStore.matches(site, profile: profile(for: targetID)).contains {
-                $0.username == username && $0.password == password
-            }
-            guard !alreadySaved else { return }
-            saveOffer = BrowserSaveOffer(tabID: targetID, site: site,
-                                         username: username, password: password)
+            offerToSave(body, targetID: targetID, webView: webView)
         case "favicon":
             guard let site = body["site"] as? String, let href = body["href"] as? String else { return }
             BrowserFaviconStore.shared.remember(host: site, href: href)
@@ -1226,6 +1217,36 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         }
     }
 
+    /// Someone signed in: ask "Save this login?", or log the reason for not asking. Never logs the site,
+    /// the name or the password.
+    private func offerToSave(_ body: [String: Any], targetID: String, webView: WKWebView) {
+        func skip(_ why: String) { AppLog.write("browser passwords: didn't ask to save a login (\(why))") }
+        guard !isPrivateTarget(targetID, webView: webView) else { return skip("private page") }
+        guard BrowserPasswordStore.enabled else { return skip("saved logins are turned off in Settings") }
+        guard let site = body["site"] as? String, !BrowserPasswordStore.normalize(site).isEmpty,
+              let password = body["password"] as? String, !password.isEmpty else { return skip("no site or no password") }
+        if loginOffer?.tabID == targetID { loginOffer = nil }
+        clearOTPOffer(for: targetID)
+        var username = body["username"] as? String ?? ""
+        if username.isEmpty, let step = firstStepNames[targetID], Date().timeIntervalSince(step.at) < 600 {
+            username = step.name
+        }
+        guard !username.isEmpty else { return skip("no name or email found next to the password") }
+        firstStepNames[targetID] = nil
+        // "Never save a login for this website" wins, for the page and for a sign-in box inside it.
+        let page = webView.url?.absoluteString ?? site
+        if BrowserSitePolicy.neverSaveMatches(address: page, list: neverSaveHosts)
+            || BrowserSitePolicy.host(BrowserSitePolicy.normalizedHost(site), matchesAny: neverSaveHosts) {
+            if saveOffer?.tabID == targetID { saveOffer = nil }
+            return skip("this site is on the never-save list")
+        }
+        if BrowserPasswordStore.matches(site, profile: profile(for: targetID)).contains(where: {
+            $0.username == username && $0.password == password
+        }) { return skip("already saved") }
+        saveOffer = BrowserSaveOffer(tabID: targetID, site: site, username: username, password: password)
+        AppLog.write("browser passwords: asking to save a login")
+    }
+
     /// Save only after the person presses Save. A declined login is never written anywhere.
     func answerSaveOffer(_ id: UUID, save: Bool) {
         guard let offer = saveOffer, offer.id == id else { return }
@@ -1372,6 +1393,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         config.userContentController.add(formRelay, contentWorld: BrowserFormRelay.world,
                                          name: BrowserFormRelay.name)
         config.userContentController.addUserScript(BrowserFormRelay.script)
+        config.userContentController.addUserScript(BrowserSaveCapture.script)
         config.userContentController.add(openTabRelay, name: BrowserOpenTabRelay.name)
         config.userContentController.addUserScript(BrowserOpenTabRelay.script)
     }
@@ -1547,6 +1569,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         // This also runs when private is turned off, so the old private data is dropped right away.
         privateStores[id] = nil
         lastShownAt[id] = nil
+        firstStepNames[id] = nil
         guard let v = views.removeValue(forKey: id) else {
             if let i = tabs.firstIndex(where: { $0.id == id }) { tabs[i].unloaded = true }
             return
@@ -2322,6 +2345,9 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
             if !ucc.userScripts.contains(where: { $0.source == BrowserFormRelay.script.source }) {
                 ucc.addUserScript(BrowserFormRelay.script)
             }
+            if !ucc.userScripts.contains(where: { $0.source == BrowserSaveCapture.source }) {
+                ucc.addUserScript(BrowserSaveCapture.script)
+            }
         }
         ucc.removeScriptMessageHandler(forName: BrowserOpenTabRelay.name)
         ucc.add(openTabRelay, name: BrowserOpenTabRelay.name)
@@ -2422,7 +2448,15 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
             popupViews.removeValue(forKey: popupID)
             if loginOffer?.tabID == popupID { loginOffer = nil }
             clearOTPOffer(for: popupID)
-            if saveOffer?.tabID == popupID { saveOffer = nil }
+            // A sign-in window closes itself the moment you're in. The question must not go with it.
+            if saveOffer?.tabID == popupID {
+                saveOffer = popupOwner(of: webView).flatMap { owner in
+                    guard tabs.contains(where: { $0.id == owner }), var offer = saveOffer else { return nil }
+                    offer.tabID = owner
+                    return offer
+                }
+            }
+            firstStepNames[popupID] = nil
         }
         windowOwners.removeObject(forKey: webView)
     }
@@ -2430,9 +2464,20 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
     /// The page closed its own window (window.close()), e.g. after a sign-in.
     func webViewDidClose(_ webView: WKWebView) {
         guard popupOwner(of: webView) != nil else { return }
-        PopupWindows.shared.close(webView)
-        cleanupPopup(webView)
-        AppLog.write("browser: a page closed its own window")
+        webView.window?.orderOut(nil) // gone for the person at once
+        var finished = false
+        func finish() {
+            guard !finished else { return }
+            finished = true
+            PopupWindows.shared.close(webView)
+            cleanupPopup(webView)
+            AppLog.write("browser: a page closed its own window")
+        }
+        guard viewToPopup[ObjectIdentifier(webView)] != nil else { return finish() }
+        // Was that a sign-in? The page says so before it goes (`BrowserSaveCapture`), at most a second later.
+        webView.evaluateJavaScript("window.__frequencySave ? window.__frequencySave.leaving() : false",
+                                   in: nil, in: BrowserFormRelay.world) { _ in finish() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { finish() }
     }
 
     // "OK", "Are you sure?" and "Type a name" boxes. Without these, "Are you sure?" quietly

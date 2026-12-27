@@ -36,6 +36,8 @@ struct BrowserLoginField: Codable, Hashable, Identifiable {
 /// fields (position, kind, a few attributes), the page's chosen favicon, and whether a media
 /// element is playing. It never reads the rest of the page.
 ///
+/// Asking "Save this login?" is `BrowserSaveCapture`, which reports through this relay too.
+///
 /// It also gives `SystemAutoFill` three helpers (`__frequencyBridgeSet`, `__frequencyBridgeSpread`,
 /// `__frequencyBridgeFocus`) so a value typed or AutoFilled into the native field lands in the web box.
 final class BrowserFormRelay: NSObject, WKScriptMessageHandler {
@@ -43,10 +45,21 @@ final class BrowserFormRelay: NSObject, WKScriptMessageHandler {
     static let worldName = "frequencyLoginFields"
     static let world = WKContentWorld.world(name: worldName)
 
+    /// What `BrowserSaveCapture` sends, from the page or a frame in it.
+    static let saveKinds: Set<String> = ["submit", "username", "saveSkipped"]
+
     var onMessage: (([String: Any], WKWebView?) -> Void)?
 
     func userContentController(_ ucc: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard let body = message.body as? [String: Any] else { return }
+        guard var body = message.body as? [String: Any] else { return }
+        let kind = body["kind"] as? String ?? ""
+        if BrowserFormRelay.saveKinds.contains(kind) {
+            // Who is asking comes from WebKit, never from what the page's script says.
+            let host = message.frameInfo.securityOrigin.host
+            if !host.isEmpty { body["site"] = host }
+        } else if !message.frameInfo.isMainFrame {
+            return // boxes are only reported for the page itself: their place in a frame would be wrong
+        }
         onMessage?(body, message.webView)
     }
 
@@ -54,7 +67,7 @@ final class BrowserFormRelay: NSObject, WKScriptMessageHandler {
     (function () {
       if (window.__frequencyLoginFields) return;
       window.__frequencyLoginFields = true;
-      var n = 0, lastFocus = 0, lastEl = null, lastHadValue = false, offerActive = false, filled = false;
+      var n = 0, lastFocus = 0, lastEl = null, lastHadValue = false, offerActive = false;
       // The box Frequency just handed focus back to from its native AutoFill field. Its next focus
       // events are ours, not the person's, so they must not open the native field again.
       var suppressEl = null, suppressAt = 0;
@@ -201,20 +214,6 @@ final class BrowserFormRelay: NSObject, WKScriptMessageHandler {
       ['focusin', 'click', 'input'].forEach(function (event) {
         document.addEventListener(event, function (e) { focus(e.target, event); }, true);
       });
-      document.addEventListener('submit', function (e) {
-        var form = e.target;
-        if (!form || !form.getElementsByTagName) return;
-        var user = '', pass = '';
-        var inputs = form.getElementsByTagName('input');
-        for (var i = 0; i < inputs.length; i++) {
-          var el = inputs[i];
-          if (isPassword(el) && !pass) pass = el.value || '';
-          else if (isUser(el) && !user) user = el.value || '';
-        }
-        if (!user || !pass || filled) return;
-        offerActive = false;
-        post({ kind: 'submit', site: location.hostname, username: user, password: pass });
-      }, true);
       window.addEventListener('scroll', function () {
         if (!offerActive) return;
         offerActive = false;
@@ -271,22 +270,22 @@ final class BrowserFormRelay: NSObject, WKScriptMessageHandler {
         el.dispatchEvent(new Event('change', { bubbles: true }));
         return true;
       }
+      // Tells BrowserSaveCapture that this value was filled, not typed: no "Save this login?" for it.
+      function noteFill(value) { if (window.__frequencySave) window.__frequencySave.noteFill(value); }
       window.__frequencyFillLogin = function (items) {
         var ok = false;
         for (var i = 0; i < items.length; i++) {
-          if (set(items[i][0], items[i][1])) ok = true;
+          if (set(items[i][0], items[i][1])) { ok = true; noteFill(items[i][1]); }
         }
-        if (ok) filled = true;
         return ok;
       };
-      window.__frequencyResetLogin = function () { filled = false; };
 
       // ---- Native AutoFill bridge (SystemAutoFill.swift) ----
       function byID(id) { return document.querySelector('[data-frequency-field-id="' + id + '"]'); }
       // markFilled: the value came from macOS AutoFill, so don't offer to save it in Frequency too.
       window.__frequencyBridgeSet = function (id, value, markFilled) {
         var ok = set(id, value);
-        if (ok && markFilled) filled = true;
+        if (ok && markFilled) noteFill(value);
         return ok;
       };
       window.__frequencyBridgeSpread = function (ids, chars) {

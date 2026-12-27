@@ -61,11 +61,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let args = CommandLine.arguments
         if AppHome.isTestApp(AppHome.bundleID),
            args.contains("--check-studio-mode") || args.contains("--check-snooper") || args.contains("--capture-visuals") || args.contains("--check-all-features")
-            || args.contains("--check-autofill-dismiss") || args.contains("--check-paste") || args.contains("--check-send-files") || args.contains("--check-chat-bottom") || args.contains("--check-chat-open") || args.contains("--check-box-top") || args.contains("--check-ai-drafts") || args.contains("--check-youtube-defaults")
+            || args.contains("--check-autofill-dismiss") || args.contains("--check-save-login") || args.contains("--check-paste") || args.contains("--check-send-files") || args.contains("--check-chat-bottom") || args.contains("--check-chat-open") || args.contains("--check-box-top") || args.contains("--check-ai-drafts") || args.contains("--check-youtube-defaults")
             || args.contains("--check-link-open") || args.contains("--check-tab-drag") || args.contains("--check-shrink") || args.contains("--check-clean")
             || args.contains("--check-agent-tasks") || args.contains("--check-popup") || args.contains("--check-video-play") || args.contains("--check-real-video") || args.contains("--check-vpn-isolation")
             || args.contains("--check-update") || args.contains("--check-update-refuse") || args.contains("--check-update-after") || args.contains("--check-update-quit")
-            || args.contains("--check-restart") || args.contains("--check-restart-after") || args.contains("--check-quiet-build")
+            || args.contains("--check-restart") || args.contains("--check-restart-after") || args.contains("--check-quiet-build") || args.contains("--check-github-update")
             || args.contains("--check-sounds") || args.contains("--check-notifications") || args.contains("--check-chrome-import") {
             NSApp.setActivationPolicy(.accessory)
         }
@@ -142,6 +142,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         TabDragCheck.runIfAsked()
         NotificationSoundsCheck.runIfAsked()
         AutoFillDismissCheck.runIfAsked()
+        SaveLoginCheck.runIfAsked()
         PasteCheck.runIfAsked()
         ChatTypingCheck.runIfAsked()
         WebTypingCheck.runIfAsked()

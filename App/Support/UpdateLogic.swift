@@ -98,6 +98,23 @@ enum UpdateLogic {
         return nil
     }
 
+    /// The GitHub repository updates come from.
+    static let updateSource = "shredcrypt/frequency-mac"
+
+    /// From `git remote -v`: the name of the remote that is `source`, or its web address when none is.
+    static func updateRemote(_ remotes: String, source: String) -> String {
+        for line in remotes.split(whereSeparator: \.isNewline) {
+            let parts = line.split(whereSeparator: { $0 == "\t" || $0 == " " }).map(String.init)
+            guard parts.count >= 2 else { continue }
+            var address = parts[1].lowercased()
+            while address.hasSuffix("/") { address.removeLast() }
+            if address.hasSuffix(".git") { address.removeLast(4) }
+            let steps = address.split(whereSeparator: { $0 == "/" || $0 == ":" }).suffix(2).joined(separator: "/")
+            if address.contains("github.com"), steps == source.lowercased() { return parts[0] }
+        }
+        return "https://github.com/\(source).git"
+    }
+
     static func isValidGitSHA(_ sha: String) -> Bool {
         sha.count == 40 && sha.unicodeScalars.allSatisfy {
             ("0"..."9").contains($0) || ("a"..."f").contains($0)

@@ -24,7 +24,10 @@ final class AppUpdate {
     /// What the last update came to, shown once after the restart.
     private(set) var outcome: UpdateLogic.Outcome?
     /// The parked copy can't be used (shown in the same card, with the reason).
-    private(set) var problem: String?
+    private(set) var problem: String? { didSet { messageForAI = nil } }
+    /// With `problem`: what the card's copy button puts on the clipboard for the person's own AI tool.
+    private(set) var messageForAI: String?
+    private(set) var copiedForAI = false
     /// "Later" hides the card for this copy until a newer one is parked.
     private(set) var laterBuild: String?
     /// "Later" hides the GitHub update card until an even newer commit is pushed.
@@ -33,6 +36,8 @@ final class AppUpdate {
     private(set) var autoApplyCountdown: Int?
     /// The update check after a restart has run (the test app's check waits for it).
     private(set) var startupCheckDone = false
+    /// Test app only: its check (`--check-github-update`) made a throwaway copy to update. Never the real source folder.
+    @ObservationIgnored var usesMadeUpCopy = false
 
     @ObservationIgnored private var watcher: DispatchSourceFileSystemObject?
     @ObservationIgnored private var repoWatcher: DispatchSourceFileSystemObject?
@@ -174,7 +179,8 @@ final class AppUpdate {
 
     private func locateRepo() -> URL? {
         let home = NSHomeDirectory()
-        let candidates = [
+        // The test app only ever uses the made-up folder its checks give it, never the real source folder.
+        let candidates = AppHome.isTestApp(AppHome.bundleID) ? [UserDefaults.standard.string(forKey: "appUpdate.repoPath") ?? ""] : [
             ready?.repo,
             Bundle.main.object(forInfoDictionaryKey: "FQRepoPath") as? String, // the folder it was built from
             UserDefaults.standard.string(forKey: "appUpdate.repoPath"),
@@ -194,15 +200,17 @@ final class AppUpdate {
     /// Non-blocking, throttled check against GitHub `origin/main` so pushing a commit automatically
     /// surfaces the Update & Restart button on any teammate's Mac cloned from the repo.
     func checkGitHubIfDue(force: Bool = false) {
-        guard !AppHome.isTestApp(AppHome.bundleID) else { return }
+        if AppHome.isTestApp(AppHome.bundleID), !usesMadeUpCopy { return }
         guard ready == nil, phase == .idle, quietBuild == nil, !checkingGitHub else { return }
         guard let repo = locateRepo(),
-              FileManager.default.fileExists(atPath: repo.appendingPathComponent(".git").path) else { return }
+              FileManager.default.fileExists(atPath: repo.appendingPathComponent(".git").path) else {
+            return noteCannotUpdate(locateRepo()?.path)
+        }
         if !force, let last = lastGitHubCheck, Date().timeIntervalSince(last) < Self.githubCheckInterval { return }
         checkingGitHub = true
         lastGitHubCheck = Date()
         Task {
-            let result = await Task.detached(priority: .utility) { Self.probeGitHubUpdate(in: repo) }.value
+            let result = await Task.detached(priority: .utility) { UpdateGit.probe(in: repo) }.value
             checkingGitHub = false
             let signInText = AppLanguageManager.shared.tr("Frequency can't check for updates: GitHub didn't accept this Mac's saved sign-in. Sign in to GitHub again on this Mac, for example with GitHub Desktop.")
             if case .signInRefused = result {
@@ -239,7 +247,7 @@ final class AppUpdate {
 
     private var signInRefusedShown = false
 
-    /// Pulls `origin/main` fast-forward only, builds quietly via `scripts/install.sh`, and restarts.
+    /// Brings in the newest version next to the person's own changes (`UpdateGit`), builds quietly via `scripts/install.sh`, and restarts.
     func updateFromGitHub() {
         guard phase == .idle, quietBuild == nil, let remote = remoteUpdate, let repo = locateRepo() else { return }
         phase = .updatingFromGitHub
@@ -247,19 +255,26 @@ final class AppUpdate {
         outcome = nil
         AppLog.write("update: pulling GitHub update \(remote.shortRemoteSHA) from \(repo.path)")
         Task {
-            let pullError = await Task.detached(priority: .userInitiated) { Self.pullMainFastForward(in: repo) }.value
-            if let pullError {
+            let result = await Task.detached(priority: .userInitiated) { UpdateGit.pull(in: repo) }.value
+            let keptOwnChanges: Bool
+            switch result {
+            case .failure(let error):
                 phase = .idle
-                let msg = pullError.localizedMessage
-                problem = msg
-                AppLog.write("update: GitHub pull failed: \(pullError.logDetail)")
+                let said = Self.explain(error, repo: repo)
+                problem = said.text
+                messageForAI = said.forAI // after `problem`, which clears it
+                copiedForAI = false
+                AppLog.write("update: GitHub pull failed: \(error.logDetail)")
                 return
+            case .success(let pulled):
+                keptOwnChanges = pulled.keptOwnChanges
+                if keptOwnChanges { AppLog.write("update: merged the update with this copy's own changes") }
             }
             remoteUpdate = nil
             laterRemoteSHA = nil
             let note = repo.appendingPathComponent(".frequency-rebuild-needed")
             do {
-                try Self.gitHubNote.write(to: note, options: .atomic)
+                try (keptOwnChanges ? Self.mergedNote : Self.gitHubNote).write(to: note, options: .atomic)
             } catch {
                 phase = .idle
                 problem = String(format: AppLanguageManager.shared.tr("Pulled the update, but couldn't start the build: %@"), error.localizedDescription)
@@ -272,7 +287,11 @@ final class AppUpdate {
 
     /// What the note says when it is a GitHub update, so a failed build still says so after Frequency is reopened.
     private static let gitHubNote = Data("github-update\n".utf8)
+    /// The same, when the update was merged with the person's own changes: those are the likely reason if it can't be built.
+    private static let mergedNote = Data("github-update with own changes\n".utf8)
     private var buildingGitHubUpdate = false
+    private var buildingOwnChanges = false
+    private var cannotUpdateLogged = false
 
     private func buildPulledUpdate() {
         autoRestartAfterQuietBuild = true
@@ -292,7 +311,7 @@ final class AppUpdate {
         canRetryBuild = false
         problem = nil
         do {
-            try Self.gitHubNote.write(to: repo.appendingPathComponent(".frequency-rebuild-needed"), options: .atomic)
+            try (buildingOwnChanges ? Self.mergedNote : Self.gitHubNote).write(to: repo.appendingPathComponent(".frequency-rebuild-needed"), options: .atomic)
         } catch {
             problem = String(format: AppLanguageManager.shared.tr("Pulled the update, but couldn't start the build: %@"), error.localizedDescription)
             AppLog.write("update: couldn't write rebuild note: \(error.localizedDescription)")
@@ -304,180 +323,80 @@ final class AppUpdate {
         buildPulledUpdate()
     }
 
-    private final class PipeBuffer: @unchecked Sendable {
-        private let lock = NSLock()
-        private var storage = Data()
-
-        func set(_ data: Data) {
-            lock.lock()
-            storage = data
-            lock.unlock()
+    /// One card in plain words. `forAI` is what the button copies when the person's own AI tool can sort it out.
+    private static func explain(_ error: UpdateGit.PullError, repo: URL) -> (text: String, forAI: String?) {
+        let lang = AppLanguageManager.shared
+        func named(_ files: [String]) -> String {
+            let shown = files.prefix(4).joined(separator: ", ")
+            return files.count > 4 ? String(format: lang.tr("%@ and %d more"), shown, files.count - 4) : shown
         }
-
-        func get() -> Data {
-            lock.lock()
-            defer { lock.unlock() }
-            return storage
-        }
-    }
-
-    nonisolated private static func runGit(_ args: [String], in repo: URL, timeout: TimeInterval) -> (status: Int32, stdout: String, stderr: String)? {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-        p.arguments = args
-        p.currentDirectoryURL = repo
-        var env = ProcessInfo.processInfo.environment
-        env["GIT_TERMINAL_PROMPT"] = "0"
-        p.environment = env
-        let out = Pipe()
-        let err = Pipe()
-        p.standardOutput = out
-        p.standardError = err
-        let exitSem = DispatchSemaphore(value: 0)
-        p.terminationHandler = { _ in exitSem.signal() }
-        do { try p.run() } catch { return nil }
-        // Drain stdout and stderr concurrently so large outputs can never deadlock the 64 KB pipe buffer.
-        let group = DispatchGroup()
-        let outBuf = PipeBuffer()
-        let errBuf = PipeBuffer()
-        group.enter()
-        DispatchQueue.global(qos: .utility).async {
-            outBuf.set(out.fileHandleForReading.readDataToEndOfFile())
-            group.leave()
-        }
-        group.enter()
-        DispatchQueue.global(qos: .utility).async {
-            errBuf.set(err.fileHandleForReading.readDataToEndOfFile())
-            group.leave()
-        }
-        if exitSem.wait(timeout: .now() + timeout) == .timedOut {
-            p.terminate()
-            if exitSem.wait(timeout: .now() + 0.3) == .timedOut {
-                let pid = p.processIdentifier
-                if pid > 0 {
-                    kill(pid, SIGKILL)
-                    _ = exitSem.wait(timeout: .now() + 0.5)
-                }
-            }
-            _ = group.wait(timeout: .now() + 1.0)
-            return nil
-        }
-        _ = group.wait(timeout: .now() + 2.0)
-        let stdout = String(data: outBuf.get(), encoding: .utf8) ?? ""
-        let stderr = String(data: errBuf.get(), encoding: .utf8) ?? ""
-        return (p.terminationStatus, stdout, stderr)
-    }
-
-    private enum GitHubProbeResult: Sendable {
-        case update(UpdateLogic.RemoteUpdate)
-        case upToDate
-        case failed(String)
-        case signInRefused
-    }
-
-    private enum GitPullError: Sendable {
-        case statusCheckFailed
-        case notOnMain(String)
-        case dirtyWorkingTree
-        case timedOut
-        case pullFailed(String)
-
-        var logDetail: String {
-            switch self {
-            case .statusCheckFailed: return "git status failed"
-            case .notOnMain(let b): return "active branch is \(b), not main"
-            case .dirtyWorkingTree: return "dirty working tree"
-            case .timedOut: return "git pull timed out"
-            case .pullFailed(let d): return d
-            }
-        }
-
-        @MainActor var localizedMessage: String {
-            let lang = AppLanguageManager.shared
-            switch self {
-            case .statusCheckFailed:
-                return lang.tr("Couldn't check your local Frequency folder. Nothing was changed.")
-            case .notOnMain(let branch):
-                return String(format: lang.tr("Frequency is currently on branch “%@”, not main. Switch back to main before auto-updating."), branch)
-            case .dirtyWorkingTree:
-                return lang.tr("You have local code edits in Frequency, so auto-update stopped to keep them safe. Pull manually when ready.")
-            case .timedOut:
-                return lang.tr("GitHub took too long to respond. Try again when your connection is steady.")
-            case .pullFailed(let detail):
-                return String(format: lang.tr("Couldn't pull the update from GitHub (%@). Nothing was changed."), detail)
-            }
+        switch error {
+        case .statusCheckFailed:
+            return (lang.tr("Couldn't check your local Frequency folder. Nothing was changed."), nil)
+        case .noBranch:
+            return (lang.tr("Your Frequency folder isn't on a branch, so the update has nowhere to go. Nothing was changed. Your AI tool can fix this: copy the message for it."),
+                    aiMessage(repo, "The folder has no branch checked out (detached HEAD). First put my current state on a branch without losing anything."))
+        case .unfinishedMerge:
+            return (lang.tr("An earlier merge in your Frequency folder isn't finished, so the update can't go in. Nothing was changed. Your AI tool can finish it: copy the message for it."),
+                    aiMessage(repo, "An earlier merge or rebase there is not finished. Finish it first, keeping my changes."))
+        case .conflict(let files):
+            return (String(format: lang.tr("The update and your own changes edit the same lines in %@. Nothing was changed. Your AI tool can combine them: copy the message for it."), named(files)),
+                    aiMessage(repo, "My own changes and the update edit the same lines in: \(files.joined(separator: ", "))."))
+        case .untrackedInTheWay(let files):
+            return (String(format: lang.tr("The update has new files with the same names as files of yours: %@. Nothing was changed. Your AI tool can combine them: copy the message for it."), named(files)),
+                    aiMessage(repo, "Files of mine that git doesn't track have the same names as new files in the update: \(files.joined(separator: ", "))."))
+        case .timedOut:
+            return (lang.tr("GitHub took too long to respond. Try again when your connection is steady."), nil)
+        case .pullFailed(let detail):
+            return (String(format: lang.tr("Couldn't bring in the update from GitHub (%@). Your own changes are safe."), detail), nil)
         }
     }
 
-    nonisolated private static func probeGitHubUpdate(in repo: URL) -> GitHubProbeResult {
-        guard let branchRes = runGit(["rev-parse", "--abbrev-ref", "HEAD"], in: repo, timeout: 4), branchRes.status == 0 else { return .failed("the branch couldn't be read") }
-        let activeBranch = branchRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Only advertise main-branch GitHub updates when the local repo is actually checked out on main.
-        guard activeBranch == "main" else { return .upToDate }
-        guard let localRes = runGit(["rev-parse", "HEAD"], in: repo, timeout: 4), localRes.status == 0 else { return .failed("the local version couldn't be read") }
-        let localSHA = localRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let lsRes = runGit(["ls-remote", "origin", "refs/heads/main"], in: repo, timeout: 8) else { return .failed("no answer in 8 seconds") }
-        guard lsRes.status == 0, let remoteSHA = UpdateLogic.parseLsRemoteSHA(lsRes.stdout, branch: "main") else {
-            // Only the kind of problem: git's own words can hold the address of the repo.
-            let words = lsRes.stderr.lowercased()
-            let signIn = ["authentication failed", "could not read username", "permission denied"].contains(where: words.contains)
-                || (words.contains("repository") && words.contains("not found"))
-            return signIn ? .signInRefused : .failed("git ended with status \(lsRes.status)")
-        }
-        let alreadyInHistory: Bool
-        if localSHA == remoteSHA {
-            alreadyInHistory = true
-        } else {
-            // If merge-base times out or hits an unexpected git error, bail out rather than risking a false update banner.
-            // Exit 0 = already in HEAD; exit 1 = not ancestor; exit 128 = remote commit not fetched locally yet.
-            guard let anc = runGit(["merge-base", "--is-ancestor", remoteSHA, "HEAD"], in: repo, timeout: 4),
-                  anc.status == 0 || anc.status == 1 || anc.status == 128 else { return .failed("the two versions couldn't be compared") }
-            alreadyInHistory = (anc.status == 0)
-        }
-        if let update = UpdateLogic.remoteUpdate(localSHA: localSHA, remoteSHA: remoteSHA, branch: "main",
-                                                 remoteAlreadyInLocalHistory: alreadyInHistory) {
-            return .update(update)
-        }
-        return .upToDate
+    private static func aiMessage(_ repo: URL, _ what: String) -> String {
+        """
+        Please update my copy of Frequency in \(repo.path) to the newest version without losing my own changes.
+        \(what)
+        1. Commit my uncommitted changes, so nothing can get lost.
+        2. git fetch \(UpdateGit.remote(in: repo)) main, then git merge FETCH_HEAD.
+        3. Where both sides changed the same lines, keep what my change does and what the update does.
+        4. Run scripts/install.sh. Frequency then shows "Restart to Update". Don't quit Frequency yourself.
+        """
     }
 
-    nonisolated private static func pullMainFastForward(in repo: URL) -> GitPullError? {
-        guard let branchRes = runGit(["rev-parse", "--abbrev-ref", "HEAD"], in: repo, timeout: 4),
-              branchRes.status == 0 else {
-            return .statusCheckFailed
-        }
-        let activeBranch = branchRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard activeBranch == "main" else {
-            return .notOnMain(activeBranch)
-        }
-        guard let statusRes = runGit(["status", "--porcelain", "--untracked-files=no"], in: repo, timeout: 5),
-              statusRes.status == 0 else {
-            return .statusCheckFailed
-        }
-        if !statusRes.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return .dirtyWorkingTree
-        }
-        guard let pullRes = runGit(["pull", "--ff-only", "origin", "main"], in: repo, timeout: 25) else {
-            return .timedOut
-        }
-        guard pullRes.status == 0 else {
-            let detail = pullRes.stderr.split(separator: "\n").first.map(String.init) ?? "status \(pullRes.status)"
-            return .pullFailed(detail)
-        }
-        return nil
+    /// The button on the card. The card stays, so the reason can still be read.
+    func copyMessageForAI() {
+        guard let messageForAI else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(messageForAI, forType: .string)
+        copiedForAI = true
+        AppLog.write("update: message for the person's AI tool copied")
+    }
+
+    /// This copy can't get updates at all (its folder is gone or isn't connected to git). Said once, not every start.
+    private func noteCannotUpdate(_ folder: String?) {
+        guard !cannotUpdateLogged else { return }
+        cannotUpdateLogged = true
+        AppLog.write("update: can't look for updates (\(folder == nil ? "the source folder wasn't found" : "the source folder has no git history"))")
+        let key = "appUpdate.cannotUpdateShown"
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        UserDefaults.standard.set(true, forKey: key)
+        problem = AppLanguageManager.shared.tr("Frequency can't get updates on this Mac: the folder it was built from is gone or was downloaded without git. Everything else works. To get updates again, ask the person who gave you Frequency for the setup steps.")
     }
 
     /// An AI tool that can't build leaves `<repo>/.frequency-rebuild-needed`. Frequency then builds the new
     /// version out of sight; the only thing the person sees is "Restart to Update" once it is ready.
     private func buildQuietlyIfAsked() {
         // The test app shares the source folder and must never build the real app; only its own check gets here.
-        if AppHome.isTestApp(AppHome.bundleID), !CommandLine.arguments.contains("--check-quiet-build") { return }
+        if AppHome.isTestApp(AppHome.bundleID), !CommandLine.arguments.contains("--check-quiet-build"),
+           !usesMadeUpCopy { return }
         guard quietBuild == nil, let repo = locateRepo() else { return }
         let note = repo.appendingPathComponent(".frequency-rebuild-needed")
         guard let written = (try? FileManager.default.attributesOfItem(atPath: note.path)[.modificationDate]) as? Date,
               written != builtNote else { return }
         builtNote = written
-        buildingGitHubUpdate = (try? Data(contentsOf: note)) == Self.gitHubNote
+        let says = try? Data(contentsOf: note)
+        buildingOwnChanges = says == Self.mergedNote
+        buildingGitHubUpdate = says == Self.gitHubNote || buildingOwnChanges
 
         let log = dir.appendingPathComponent("build.log")
         FileManager.default.createFile(atPath: log.path, contents: nil)
@@ -520,7 +439,9 @@ final class AppUpdate {
             let lines = ((try? String(contentsOf: log, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
             let why = lines.first { $0.contains("error:") } ?? lines.last { !$0.trimmingCharacters(in: .whitespaces).isEmpty } ?? "status \(status)"
             canRetryBuild = buildingGitHubUpdate
-            problem = String(format: AppLanguageManager.shared.tr(buildingGitHubUpdate
+            problem = String(format: AppLanguageManager.shared.tr(buildingOwnChanges
+                ? "The update was combined with your own changes, but together they couldn't be built, so you're still on the version that works. Ask the AI that made your changes to fix this: %@"
+                : buildingGitHubUpdate
                 ? "The update was downloaded but couldn't be built, so you're still on the version that works. Try again. If it fails again, send this to the person who gave you Frequency: %@"
                 : "The new version couldn't be built, so you're still on the version that works. Ask the AI that made the change to fix this: %@"), why)
             AppLog.write("update: quiet build failed status=\(status) \(why)")
