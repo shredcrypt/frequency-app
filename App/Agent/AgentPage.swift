@@ -534,6 +534,9 @@ final class AgentPage: NSObject {
     func close() {
         if adopted { return letGo() }
         web?.stopLoading()
+        web?.setAllMediaPlaybackSuspended(true)
+        web?.configuration.userContentController.removeAllUserScripts()
+        web?.configuration.userContentController.removeAllScriptMessageHandlers()
         web?.navigationDelegate = nil
         web?.uiDelegate = nil
         web?.removeFromSuperview()
@@ -545,6 +548,7 @@ final class AgentPage: NSObject {
         web = nil
         panel = nil
         run?.task.setPage(nil)
+        MemoryTrim.soon(after: 0.5)
     }
 
     // MARK: Watching

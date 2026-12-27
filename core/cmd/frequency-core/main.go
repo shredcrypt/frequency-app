@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"frequency/core/internal/connector"
 	"frequency/core/internal/connectors/fanvue"
@@ -45,7 +46,7 @@ func main() {
 	noIMessage := flag.Bool("no-imessage", false, "run without iMessage (the empty test app)")
 	flag.Parse()
 
-	// RAM rules: hard soft-limit for the Go heap and a more eager GC.
+	// RAM rules: soft-limit for the Go heap and an eager GC.
 	debug.SetMemoryLimit(120 << 20)
 	debug.SetGCPercent(50)
 
@@ -113,7 +114,8 @@ func run(dataDir, agentPath string, noIMessage bool) error {
 		_, _ = st.UpsertAccount(ctx, "imessage", "local", "iMessage")
 	}
 
-	stateDB.SetMaxOpenConns(4) // protocol stores do concurrent reads
+	stateDB.SetMaxOpenConns(2) // lower SQLCipher page-cache footprint while still allowing concurrent reads
+	stateDB.SetMaxIdleConns(2) // match MaxOpenConns so warmed connections stay hot with zero KDF churn
 	wa := whatsapp.NewHub(stateDB)
 	sig := signalconn.NewHub(stateDB)
 	tgHub := telegram.NewHub(st, stateDB)
@@ -138,6 +140,28 @@ func run(dataDir, agentPath string, noIMessage bool) error {
 	}, dataDir)
 	eng.Gmail = hub
 	eng.Previews = linkpreview.New(st.DB, dataDir)
+	eng.OnMemoryTrim = func(ctx context.Context) {
+		// Trim only already-idle stateDB connections so trim never opens a new SQLCipher
+		// connection or competes with active connectors for the 2-connection pool.
+		n := min(stateDB.Stats().Idle, 2)
+		if n <= 0 {
+			return
+		}
+		trimCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		defer cancel()
+		conns := make([]*sql.Conn, 0, n)
+		for range n {
+			c, err := stateDB.Conn(trimCtx)
+			if err != nil {
+				break
+			}
+			_, _ = c.ExecContext(trimCtx, `PRAGMA shrink_memory`)
+			conns = append(conns, c)
+		}
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	}
 	tgHub.AskPassword = eng.AskPassword("telegram")
 	eng.Linkers = map[string]engine.Linker{"whatsapp": wa, "signal": sig, "telegram": tgHub}
 	hub.OnProblem(func(msg string) { _ = peer.Emit("notice", map[string]any{"text": msg}) })

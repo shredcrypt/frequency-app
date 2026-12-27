@@ -161,28 +161,127 @@ struct GIFView: View {
 
 struct AnimatedImage: NSViewRepresentable {
     let path: String
-    func makeNSView(context: Context) -> NSImageView {
-        let v = NSImageView()
-        v.animates = true
+
+    final class OcclusionAwareImageView: NSImageView {
+        var onWindowChange: (() -> Void)?
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            onWindowChange?()
+        }
+    }
+
+    final class Coordinator {
+        var task: Task<Void, Never>?
+        var loadedPath: String?
+        weak var view: NSImageView?
+        var observers: [NSObjectProtocol] = []
+
+        @MainActor
+        func installObservers(for view: NSImageView) {
+            self.view = view
+            removeObservers()
+            let nc = NotificationCenter.default
+            observers.append(nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateAnimationState() }
+            })
+            observers.append(nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.updateAnimationState() }
+            })
+            observers.append(nc.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: nil, queue: .main) { [weak self] note in
+                MainActor.assumeIsolated {
+                    guard let self, let win = self.view?.window, note.object as? NSWindow === win else { return }
+                    self.updateAnimationState()
+                }
+            })
+            updateAnimationState()
+        }
+
+        @MainActor
+        func updateAnimationState() {
+            guard let view else { return }
+            let windowVisible = view.window?.occlusionState.contains(.visible) ?? false
+            view.animates = NSApp.isActive && windowVisible
+        }
+
+        func removeObservers() {
+            let nc = NotificationCenter.default
+            for obs in observers { nc.removeObserver(obs) }
+            observers.removeAll()
+        }
+
+        deinit { removeObservers() }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> OcclusionAwareImageView {
+        let v = OcclusionAwareImageView()
         v.imageScaling = .scaleProportionallyUpOrDown
         v.canDrawSubviewsIntoLayer = true
-        v.image = NSImage(contentsOfFile: path)
+        v.onWindowChange = { [weak coordinator = context.coordinator] in
+            coordinator?.updateAnimationState()
+        }
+        context.coordinator.installObservers(for: v)
+        load(path: path, into: v, coordinator: context.coordinator)
         return v
     }
-    func updateNSView(_ v: NSImageView, context: Context) {}
+
+    func updateNSView(_ v: OcclusionAwareImageView, context: Context) {
+        context.coordinator.updateAnimationState()
+        if context.coordinator.loadedPath != path {
+            v.animates = false
+            v.image = nil
+            load(path: path, into: v, coordinator: context.coordinator)
+        }
+    }
+
+    static func dismantleNSView(_ v: OcclusionAwareImageView, coordinator: Coordinator) {
+        v.onWindowChange = nil
+        coordinator.task?.cancel()
+        coordinator.task = nil
+        coordinator.loadedPath = nil
+        coordinator.removeObservers()
+        coordinator.view = nil
+        v.animates = false
+        v.image = nil
+    }
+
+    private func load(path: String, into view: NSImageView, coordinator: Coordinator) {
+        coordinator.task?.cancel()
+        coordinator.loadedPath = path
+        coordinator.task = Task(priority: .userInitiated) { @MainActor [weak view, weak coordinator] in
+            let img = await Self.decodeImage(at: path)
+            guard !Task.isCancelled, coordinator?.loadedPath == path, let view else { return }
+            view.image = img
+            coordinator?.updateAnimationState()
+        }
+    }
+
+    // Uses NSImage(contentsOfFile:) to preserve multi-frame GIF animation via NSBitmapImageRep.
+    nonisolated private static func decodeImage(at path: String) async -> NSImage? {
+        guard !Task.isCancelled else { return nil }
+        return NSImage(contentsOfFile: path)
+    }
 }
 
 struct LoopingVideo: NSViewRepresentable {
     let url: URL
     func makeNSView(context: Context) -> LoopingPlayerView { LoopingPlayerView(url: url) }
-    func updateNSView(_ v: LoopingPlayerView, context: Context) {}
+    func updateNSView(_ v: LoopingPlayerView, context: Context) {
+        v.setURL(url)
+        v.updatePlaybackState()
+    }
     static func dismantleNSView(_ v: LoopingPlayerView, coordinator: ()) { v.stop() }
 }
 
 final class LoopingPlayerView: NSView {
     private let player = AVQueuePlayer()
     private var looper: AVPlayerLooper?
+    private var currentURL: URL
+    nonisolated(unsafe) private var observers: [NSObjectProtocol] = []
+
     init(url: URL) {
+        self.currentURL = url
         super.init(frame: .zero)
         wantsLayer = true
         let pl = AVPlayerLayer(player: player)
@@ -190,8 +289,66 @@ final class LoopingPlayerView: NSView {
         layer = pl
         player.isMuted = true
         looper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(url: url))
-        player.play()
+        installObservers()
     }
+
     required init?(coder: NSCoder) { fatalError() }
-    func stop() { player.pause(); looper = nil; player.removeAllItems() }
+
+    deinit {
+        let nc = NotificationCenter.default
+        for obs in observers { nc.removeObserver(obs) }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updatePlaybackState()
+    }
+
+    func setURL(_ url: URL) {
+        guard url != currentURL else { return }
+        currentURL = url
+        player.pause()
+        looper = nil
+        player.removeAllItems()
+        looper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(url: url))
+        updatePlaybackState()
+    }
+
+    private func installObservers() {
+        let nc = NotificationCenter.default
+        observers.append(nc.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updatePlaybackState() }
+        })
+        observers.append(nc.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updatePlaybackState() }
+        })
+        observers.append(nc.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: nil, queue: .main) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let self, let win = self.window, note.object as? NSWindow === win else { return }
+                self.updatePlaybackState()
+            }
+        })
+    }
+
+    private func removeObservers() {
+        let nc = NotificationCenter.default
+        for obs in observers { nc.removeObserver(obs) }
+        observers.removeAll()
+    }
+
+    func updatePlaybackState() {
+        let windowVisible = window?.occlusionState.contains(.visible) ?? false
+        if NSApp?.isActive == true && windowVisible {
+            if player.rate == 0 { player.play() }
+        } else {
+            if player.rate != 0 { player.pause() }
+        }
+    }
+
+    func stop() {
+        removeObservers()
+        player.pause()
+        looper = nil
+        player.removeAllItems()
+    }
 }

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -39,11 +40,13 @@ type Engine struct {
 	dataDir   string
 	Gmail     *gmail.Hub
 	Linkers   map[string]Linker
-	Previews  *linkpreview.Fetcher
-	VPN       *vpn.Manager
+	Previews     *linkpreview.Fetcher
+	VPN          *vpn.Manager
+	OnMemoryTrim func(context.Context)
 	ai        aiState
 	link      linking
 	lastSend  atomic.Int64 // newest sendTime handed out
+	lastTrim  atomic.Int64 // unix nanos of last memory.trim
 
 	fanvueLogins, fanvueBackups atomic.Int64 // sign-ins started, so a replaced one can tell what replaced it
 
@@ -244,6 +247,27 @@ func (e *Engine) ChatsChanged(ids ...int64) {
 	} else if now.Sub(e.firstChanged) < 240*time.Millisecond {
 		e.flush.Reset(80 * time.Millisecond)
 	}
+}
+
+// ChatsChangedNow flushes immediately (merging any pending ids) for interactive user actions.
+func (e *Engine) ChatsChangedNow(ids ...int64) {
+	e.cmu.Lock()
+	for _, id := range ids {
+		e.changed[id] = struct{}{}
+	}
+	if e.flush != nil {
+		e.flush.Stop()
+		e.flush = nil
+		e.firstChanged = time.Time{}
+	}
+	out := make([]int64, 0, len(e.changed))
+	for id := range e.changed {
+		out = append(out, id)
+	}
+	e.changed = map[int64]struct{}{}
+	e.cmu.Unlock()
+	slices.Sort(out)
+	_ = e.ui.Emit("chats_changed", map[string]any{"chat_ids": out})
 }
 
 func (e *Engine) flushChanged() {
@@ -465,7 +489,7 @@ func (e *Engine) Handle(method string, params json.RawMessage) (any, error) {
 		if err := e.store.MarkChatRead(ctx, p.ChatID); err != nil {
 			return nil, err
 		}
-		e.ChatsChanged(p.ChatID)
+		e.ChatsChangedNow(p.ChatID)
 		chat, err := e.store.Chat(ctx, p.ChatID)
 		if err != nil {
 			return nil, nil
@@ -557,7 +581,7 @@ func (e *Engine) Handle(method string, params json.RawMessage) (any, error) {
 		}
 		_ = os.RemoveAll(filepath.Join(e.dataDir, "attachments", fmt.Sprint(p.MessageID))) // our private copy, never your file
 		_, _ = e.store.DB.ExecContext(ctx, `DELETE FROM ai_feedback WHERE chat_id = ? AND sent = ?`, m.ChatID, strings.TrimSpace(m.Body))
-		e.ChatsChanged(m.ChatID)
+		e.ChatsChangedNow(m.ChatID)
 		return nil, nil
 
 	case "ratelimit.get":
@@ -610,9 +634,28 @@ func (e *Engine) Handle(method string, params json.RawMessage) (any, error) {
 		if err := e.store.SetSetting(ctx, p.Key, p.Value); err != nil {
 			return nil, err
 		}
-		if p.Key == "ai.config" {
+		switch p.Key {
+		case "ai.config":
 			e.aiInvalidate()
+		case "ai.persona":
+			e.aiInvalidatePersona()
 		}
+		return nil, nil
+
+	case "memory.trim":
+		nowNS := time.Now().UnixNano()
+		prev := e.lastTrim.Load()
+		if prev != 0 && nowNS-prev < int64(5*time.Second) {
+			return nil, nil
+		}
+		if !e.lastTrim.CompareAndSwap(prev, nowNS) {
+			return nil, nil
+		}
+		e.store.ShrinkMemory(ctx)
+		if e.OnMemoryTrim != nil {
+			e.OnMemoryTrim(ctx)
+		}
+		debug.FreeOSMemory()
 		return nil, nil
 	}
 	if res, ok, err := e.handleMail(ctx, method, params); ok {
@@ -679,10 +722,14 @@ func (e *Engine) send(ctx context.Context, chatID int64, text, replyTo string, f
 	if len(files) > 0 {
 		actions = append(actions, ratelimit.Media)
 	}
-	at := e.limiter.Reserve(ctx, ratelimit.Request{
+	at, pendingRL := e.limiter.ReserveDeferred(ratelimit.Request{
 		AccountID: acct.ID, Network: acct.Network, ChatID: chat.ID,
 		IsGroup: chat.Kind == "group", Actions: actions,
 	})
+	rateEvents := make([]store.RateLimitEvent, len(pendingRL))
+	for i, ev := range pendingRL {
+		rateEvents[i] = store.RateLimitEvent{AccountID: ev.AccountID, Bucket: ev.Bucket, TS: ev.TS}
+	}
 	now := time.Now()
 	status, queuedUntil := "sending", int64(0)
 	if at.Sub(now) > 250*time.Millisecond {
@@ -692,17 +739,37 @@ func (e *Engine) send(ctx context.Context, chatID int64, text, replyTo string, f
 	if len(files) > 0 {
 		kind = kindForFile(files[0]) // with or without a caption: "text" hides the picture in the chat
 	}
-	id, _, err := e.store.InsertMessage(ctx, store.Message{
-		ChatID: chat.ID, IsFromMe: true, TS: e.sendTime(now), Kind: kind,
+	if len(files) == 0 {
+		outItem := store.OutboxItem{AccountID: acct.ID, NotBefore: at.UnixMilli(), Payload: "{}"}
+		ts := e.sendTime(now)
+		msg := store.Message{
+			ChatID: chat.ID, IsFromMe: true, TS: ts, Kind: kind,
+			Body: text, ReplyTo: replyTo, Status: status,
+		}
+		id, err := e.store.InsertOutgoingMessage(ctx, msg, queuedUntil, true, &outItem, rateEvents...)
+		if err != nil {
+			return nil, err
+		}
+		if queuedUntil == 0 {
+			msg.ID = id
+			msgCopy := msg
+			outItem.Msg = &msgCopy
+		}
+		outItem.MessageID = id
+		outItem.ChatRemoteID = chat.RemoteID
+		e.out.enqueueLoaded(outItem)
+		e.ChatsChangedNow(chat.ID)
+		e.recordSendAI(ctx, chat, acct.Network, id, text)
+		return map[string]any{"message_id": id, "queued_until": queuedUntil}, nil
+	}
+	ts := e.sendTime(now)
+	id, err := e.store.InsertOutgoingMessage(ctx, store.Message{
+		ChatID: chat.ID, IsFromMe: true, TS: ts, Kind: kind,
 		Body: text, ReplyTo: replyTo, Status: status,
-	})
+	}, queuedUntil, true, nil, rateEvents...)
 	if err != nil {
 		return nil, err
 	}
-	if queuedUntil > 0 {
-		_ = e.store.SetMessageStatus(ctx, id, status, "", "", queuedUntil)
-	}
-	_ = e.store.SetChatFlags(ctx, chat.ID, store.ChatFlags{Draft: ptr("")})
 	// Keep our own copy of each file (shown in the bubble, and still there if you move the original).
 	files, err = e.keepFiles(ctx, id, files, media)
 	if err != nil {
@@ -716,15 +783,21 @@ func (e *Engine) send(ctx context.Context, chatID int64, text, replyTo string, f
 		_ = e.store.DeleteUnsent(ctx, id)
 		return nil, err
 	}
-	if strings.TrimSpace(text) != "" && contains(e.aiConfig(ctx).Networks, acct.Network) {
-		surface, edited := sendSource(ctx)
-		e.aiRecordSent(ctx, chatInfoForAI{ID: chat.ID, Network: acct.Network, Title: chat.Title, IsGroup: chat.Kind == "group"},
-			strings.TrimSpace(text), id, surface, edited)
-	}
-	e.recordAIFeedback(ctx, chat.ID, acct.Network, strings.TrimSpace(text))
-	_, _ = e.store.DB.ExecContext(ctx, `DELETE FROM ai_drafts WHERE chat_id = ?`, chat.ID)
-	e.ChatsChanged(chat.ID)
+	e.ChatsChangedNow(chat.ID)
+	e.recordSendAI(ctx, chat, acct.Network, id, text)
 	return map[string]any{"message_id": id, "queued_until": queuedUntil}, nil
+}
+
+func (e *Engine) recordSendAI(ctx context.Context, chat store.Chat, network string, id int64, text string) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed != "" && contains(e.aiConfig(ctx).Networks, network) {
+		surface, edited := sendSource(ctx)
+		e.aiRecordSent(ctx, chatInfoForAI{ID: chat.ID, Network: network, Title: chat.Title, IsGroup: chat.Kind == "group"},
+			trimmed, id, surface, edited)
+	}
+	if e.recordAIFeedback(ctx, chat.ID, network, trimmed) {
+		_, _ = e.store.DB.ExecContext(ctx, `DELETE FROM ai_drafts WHERE chat_id = ?`, chat.ID)
+	}
 }
 
 // sendTime is a message's own time, never shared by two messages: Signal tells your messages apart by it.

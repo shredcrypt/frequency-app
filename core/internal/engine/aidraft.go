@@ -122,9 +122,14 @@ type aiState struct {
 	// runs is the draft being written for each chat; a newer one stops it (see aiStartRun).
 	runs      map[int64]*aiRun
 	runSeq    uint64
-	cachedCfg *ai.Config
-	hasKey    atomic.Bool
-	acctNet   map[int64]string
+	cachedCfg      *ai.Config
+	cachedPersona  *aiPersona
+	personaGen     uint64
+	cachedContacts []aiContact
+	contactsLoaded bool
+	contactsGen    uint64
+	hasKey         atomic.Bool
+	acctNet        map[int64]string
 	// queue: drafts across chats take turns (see aiqueue.go).
 	queue aiQueue
 	// retries: a failed draft asked again at its time (see airetry.go). Under mu.
@@ -135,6 +140,21 @@ type aiState struct {
 func (e *Engine) aiInvalidate() {
 	e.ai.mu.Lock()
 	e.ai.cachedCfg = nil
+	e.ai.mu.Unlock()
+}
+
+func (e *Engine) aiInvalidatePersona() {
+	e.ai.mu.Lock()
+	e.ai.cachedPersona = nil
+	e.ai.personaGen++
+	e.ai.mu.Unlock()
+}
+
+func (e *Engine) aiInvalidateContacts() {
+	e.ai.mu.Lock()
+	e.ai.cachedContacts = nil
+	e.ai.contactsLoaded = false
+	e.ai.contactsGen++
 	e.ai.mu.Unlock()
 }
 
@@ -762,7 +782,8 @@ func (e *Engine) queryFeedback(ctx context.Context, q string, args ...any) ([]ai
 // recordAIFeedback stores a real edit when the sent text differs from the draft shown for
 // the latest incoming message in that chat, keeping the newest 5,000 rows per network (the full
 // AI reply record, with every draft and outcome, is in ai_events — see aievents.go).
-func (e *Engine) recordAIFeedback(ctx context.Context, chatID int64, network, sent string) {
+// Reports whether an ai_drafts row existed for chatID so callers can skip deleting when absent.
+func (e *Engine) recordAIFeedback(ctx context.Context, chatID int64, network, sent string) bool {
 	var drafted string
 	var forMessage int64
 	err := e.store.DB.QueryRowContext(ctx, `SELECT text, for_message FROM ai_drafts WHERE chat_id = ?`, chatID).Scan(&drafted, &forMessage)
@@ -770,7 +791,7 @@ func (e *Engine) recordAIFeedback(ctx context.Context, chatID int64, network, se
 		if !errors.Is(err, sql.ErrNoRows) {
 			slog.Warn("ai feedback read draft", "chat", chatID, "err", err)
 		}
-		return
+		return false
 	}
 	if forMessage > 0 {
 		var latestIncoming int64
@@ -779,19 +800,19 @@ func (e *Engine) recordAIFeedback(ctx context.Context, chatID int64, network, se
 			WHERE chat_id = ? AND is_from_me = 0 AND deleted = 0
 			ORDER BY ts DESC, id DESC LIMIT 1`, chatID).Scan(&latestIncoming)
 		if latestIncoming > 0 && latestIncoming != forMessage {
-			return
+			return true
 		}
 	}
 	drafted = strings.TrimSpace(drafted)
 	sent = strings.TrimSpace(sent)
 	if !materiallyDifferent(drafted, sent) {
-		return
+		return true
 	}
 	if _, err := e.store.DB.ExecContext(ctx, `
 		INSERT INTO ai_feedback (chat_id, network, drafted, sent, created_at) VALUES (?, ?, ?, ?, ?)`,
 		chatID, network, drafted, sent, time.Now().UnixMilli()); err != nil {
 		slog.Warn("ai feedback save", "chat", chatID, "err", err)
-		return
+		return true
 	}
 	slog.Info("ai feedback saved", "chat", chatID, "network", network)
 	if _, err := e.store.DB.ExecContext(ctx, `
@@ -800,6 +821,7 @@ func (e *Engine) recordAIFeedback(ctx context.Context, chatID int64, network, se
 		)`, network, network); err != nil {
 		slog.Warn("ai feedback prune", "network", network, "err", err)
 	}
+	return true
 }
 
 func materiallyDifferent(drafted, sent string) bool {
@@ -1006,6 +1028,7 @@ func (e *Engine) handleAI(ctx context.Context, method string, params json.RawMes
 			notes = excluded.notes, updated_at = excluded.updated_at`,
 			c.Key, c.Display, c.HomeTZ, c.HomePlace, c.CurrentTZ, c.CurrentPlace, c.Notes, time.Now().UnixMilli())
 		if err == nil {
+			e.aiInvalidateContacts()
 			slog.Info("ai contact saved", "has_current_tz", c.CurrentTZ != "")
 		}
 		return nil, true, err

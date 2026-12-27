@@ -152,6 +152,8 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
     private struct WeakWebView { weak var view: WKWebView? }
     @ObservationIgnored private var views: [String: WKWebView] = [:]
     @ObservationIgnored private var pools: [String: WKProcessPool] = [:]
+    @ObservationIgnored private var lastShownAt: [String: Date] = [:]
+    private static let maxLiveTabs = 6
     @ObservationIgnored private var watchers: [String: [NSKeyValueObservation]] = [:]
     @ObservationIgnored private var idleTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var tokens: [String: Int] = [:]
@@ -286,6 +288,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         canForward[id] = nil
         loading[id] = nil
         tokens[id] = nil
+        lastShownAt[id] = nil
         renderGeneration[id] = nil
         AppModel.shared.sidebarTabIDs.removeAll { $0 == "web:" + id }
         AppLog.write("browser: closed a page")
@@ -329,6 +332,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         guard tabs.contains(where: { $0.id == id }) else { return }
         let previous = activeID
         if previous != id {
+            if let previous, views[previous] != nil { lastShownAt[previous] = Date() }
             activeID = id
             if loginOffer?.tabID != id { loginOffer = nil }
             otpLookupGen &+= 1
@@ -403,6 +407,8 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
             return
         }
         if views[id] == nil { wake(id); return }
+        lastShownAt[id] = Date()
+        enforceLiveTabLimit(excluding: id)
         guard let v = views[id] else { return }
         v.unlockPageMedia()
         v.evaluateJavaScript(BrowserMediaRestore.resume) { [weak self] result, _ in
@@ -457,6 +463,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         AppLog.write("browser: page \(on ? "pinned (kept for 10 min)" : "unpinned")")
         saveSession()
         if activeID == id { cancelIdle(id) } else { hidden(id) }
+        if !on { enforceLiveTabLimit(excluding: activeID ?? "") }
     }
 
     // MARK: per-page choices
@@ -639,6 +646,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
             AppLog.write("browser: this site will stay loaded (and its subdomains)")
         } else {
             for tab in tabs where tab.id != activeID && !isKept(tab.address) { hidden(tab.id) }
+            enforceLiveTabLimit(excluding: activeID ?? "")
             AppLog.write("browser: this site may be freed again after 5 minutes away")
         }
     }
@@ -943,6 +951,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
             if playing { StudioMode.shared.lastMediaFilter = .webPage(tabID) }
             guard audioPlaying[tabID] != playing else { return }
             audioPlaying[tabID] = playing
+            if !playing { enforceLiveTabLimit(excluding: activeID ?? "") }
             AppLog.write("browser: sound \(playing ? "started" : "stopped") in a tab")
         default:
             break
@@ -1258,6 +1267,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
                 guard let self else { return }
                 if case .success = result {
                     self.audioPlaying[id] = false
+                    self.enforceLiveTabLimit(excluding: self.activeID ?? "")
                     AppLog.write("browser: muted a tab from its speaker button")
                 } else {
                     message = "Couldn't mute that tab. Right-click it and choose Free Memory Now."
@@ -1408,6 +1418,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         WebZoom.configure(v, key: "browser:" + id)
         views[id] = v
         pools[id] = pool
+        lastShownAt[id] = Date()
         viewToTab[ObjectIdentifier(v)] = id
         if !blockAds {
             configuredBlockAds[ObjectIdentifier(v)] = false
@@ -1425,6 +1436,28 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
                 MainActor.assumeIsolated { WebZoom.save(w.magnification, for: "browser:" + id) }
             },
         ]
+        enforceLiveTabLimit(excluding: id)
+    }
+
+    /// Caps concurrent live WebKit processes to keep memory bounded while sparing active, visible,
+    /// pinned, kept, audible, or agent-handoff tabs.
+    private func enforceLiveTabLimit(excluding keepID: String) {
+        guard !FlowMode.shared.on, views.count > Self.maxLiveTabs else { return }
+        let candidates = views.keys
+            .filter { id in
+                guard id != keepID, id != activeID,
+                      !StudioMode.shared.isVisibleOnScreen(.webPage(id)),
+                      audioPlaying[id] != true,
+                      AgentActivity.shared.handoff(inTab: id) == nil else { return false }
+                if let tab = tab(for: id), tab.pinned || isKept(tab.address) { return false }
+                return true
+            }
+            .sorted { (lastShownAt[$0] ?? .distantPast) < (lastShownAt[$1] ?? .distantPast) }
+        var excess = views.count - Self.maxLiveTabs
+        for id in candidates where excess > 0 {
+            unload(id, reason: "live tab limit")
+            excess -= 1
+        }
     }
 
     /// A site opened a page from a script (Agoda's Search button, "open in new window" buttons).
@@ -1513,6 +1546,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         // A private page's cookies die with its web view. Waking it starts a fresh empty store.
         // This also runs when private is turned off, so the old private data is dropped right away.
         privateStores[id] = nil
+        lastShownAt[id] = nil
         guard let v = views.removeValue(forKey: id) else {
             if let i = tabs.firstIndex(where: { $0.id == id }) { tabs[i].unloaded = true }
             return
@@ -1751,6 +1785,12 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
                 }.map(\.id)
                 for id in parked { self.unload(id, reason: "memory pressure") }
                 if !parked.isEmpty { AppLog.write("browser: freed \(parked.count) page(s) because memory is low") }
+                if YouTubeBrowser.shared.view != nil,
+                   !StudioMode.shared.isVisibleOnScreen(.youtube),
+                   !YouTubeBrowser.shared.audioPlaying {
+                    YouTubeBrowser.shared.unloadNow()
+                }
+                MemoryTrim.pressure()
             }
         }
         source.resume()

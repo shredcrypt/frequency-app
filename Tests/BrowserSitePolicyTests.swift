@@ -437,6 +437,8 @@ final class BrowserSitePolicyTests: XCTestCase {
         XCTAssertFalse(js.contains("frequency-lean-css"))
         XCTAssertTrue(js.contains("#cinematics"))
         XCTAssertTrue(BrowserSitePolicy.youTubeDefaultsCSS.contains("display: none !important"))
+        // Cinema-shaped videos: the column may shrink, in every mode, so the title isn't cut off.
+        XCTAssertTrue(BrowserSitePolicy.youTubeDefaultsCSS.contains("[is-extra-wide-video_][is-two-columns_] #primary { min-width: 0 !important; }"))
         // The player calls read from YouTube's own player, not invented ones.
         XCTAssertTrue(js.contains("isSubtitlesOn"))
         XCTAssertTrue(js.contains("toggleSubtitles"))

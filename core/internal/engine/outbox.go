@@ -103,11 +103,18 @@ func (o *outbox) put(ctx context.Context, it store.OutboxItem) error {
 	if err := o.e.store.PutOutbox(ctx, it); err != nil {
 		return err
 	}
+	o.enqueueLoaded(it)
+	return nil
+}
+
+// enqueueLoaded registers an outbox item that was already persisted in the same transaction.
+// Invariant: all cancel/delete paths (e.g. out.stop) evict o.items[messageID] under o.mu before
+// deleting the SQLite row, so an immediate-send it.Msg hint is never delivered after cancellation.
+func (o *outbox) enqueueLoaded(it store.OutboxItem) {
 	o.mu.Lock()
 	o.items[it.MessageID] = &it
 	o.mu.Unlock()
 	o.poke()
-	return nil
 }
 
 // sendNow is the "Send now" override from right-clicking a queued bubble.
@@ -275,16 +282,27 @@ func (o *outbox) deliver(it *store.OutboxItem) {
 	}
 	d.cancel = cancel
 	stopped := d.stopped
+	hintMsg := it.Msg
+	it.Msg = nil
 	o.mu.Unlock()
 	defer close(d.done)
 
-	release := func(keep bool) {
+	release := func(keep bool) bool {
+		now := time.Now().UnixMilli()
 		o.mu.Lock()
 		if !keep {
 			delete(o.items, it.MessageID)
 		}
 		delete(o.running, it.MessageID)
+		hasDue := false
+		for _, item := range o.items {
+			if item.AccountID == it.AccountID && item.NotBefore <= now {
+				hasDue = true
+				break
+			}
+		}
 		o.mu.Unlock()
+		return hasDue
 	}
 	done := func() {
 		release(false)
@@ -308,10 +326,16 @@ func (o *outbox) deliver(it *store.OutboxItem) {
 		return
 	}
 
-	msg, err := e.store.Message(db, it.MessageID)
-	if err != nil { // message deleted
-		done()
-		return
+	var msg store.Message
+	var err error
+	if hintMsg != nil {
+		msg = *hintMsg
+	} else {
+		msg, err = e.store.Message(db, it.MessageID)
+		if err != nil { // message deleted
+			done()
+			return
+		}
 	}
 	conn := e.connector(it.AccountID)
 	if conn == nil {
@@ -322,15 +346,21 @@ func (o *outbox) deliver(it *store.OutboxItem) {
 		requeue(at)
 		return
 	}
-	chat, err := e.store.Chat(db, msg.ChatID)
-	if err != nil {
-		done()
-		return
+	chatRemoteID := it.ChatRemoteID
+	if chatRemoteID == "" {
+		chat, err := e.store.Chat(db, msg.ChatID)
+		if err != nil {
+			done()
+			return
+		}
+		chatRemoteID = chat.RemoteID
 	}
 	var out connector.Outgoing
-	_ = json.Unmarshal([]byte(it.Payload), &out)
+	if it.Payload != "" && it.Payload != "{}" {
+		_ = json.Unmarshal([]byte(it.Payload), &out)
+	}
 	out.MessageID = msg.ID
-	out.ChatRemoteID = chat.RemoteID
+	out.ChatRemoteID = chatRemoteID
 	out.Text = msg.Body
 	out.ReplyTo = msg.ReplyTo
 	out.TS = msg.TS
@@ -402,14 +432,15 @@ func (o *outbox) deliver(it *store.OutboxItem) {
 		delete(o.best, msg.ID)
 	}
 	o.mu.Unlock()
+	immediate := false
 	switch {
 	case err == nil:
-		if serr := e.store.SetMessageStatus(db, msg.ID, "sent", remoteID, "", 0); serr != nil {
-			// Never leave a delivered message looking unsent.
+		if serr := e.store.MarkSentAndDeleteOutbox(db, msg.ID, remoteID); serr != nil {
 			slog.Warn("sent, but its network id couldn't be saved", "network", acctNet, "message", msg.ID, "err", serr)
 			_ = e.store.SetMessageStatus(db, msg.ID, "sent", "", "", 0)
+			_ = e.store.DeleteOutbox(db, it.MessageID)
 		}
-		done()
+		immediate = !release(false)
 		// Timing: how long the network took, and total from Enter to confirmed.
 		slog.Info("sent", "network", acctNet, "message", msg.ID, "files", len(out.Files), "bytes", size,
 			"network_ms", time.Since(started).Milliseconds(), "total_ms", time.Now().UnixMilli()-msg.TS)
@@ -441,7 +472,7 @@ func (o *outbox) deliver(it *store.OutboxItem) {
 		if permanent || it.Attempts >= 5 {
 			// Trying again can't fix a permanent failure: say why now instead of after 5 silent tries.
 			_ = e.store.SetMessageStatus(db, msg.ID, "failed", "", reason, 0)
-			release(false)
+			immediate = !release(false)
 			_ = e.store.PutOutbox(db, store.OutboxItem{MessageID: it.MessageID, AccountID: it.AccountID, NotBefore: parked, Payload: it.Payload})
 		} else {
 			at := time.Now().Add(time.Duration(1<<it.Attempts) * time.Second).UnixMilli()
@@ -449,7 +480,11 @@ func (o *outbox) deliver(it *store.OutboxItem) {
 			requeue(at)
 		}
 	}
-	e.ChatsChanged(msg.ChatID)
+	if immediate {
+		e.ChatsChangedNow(msg.ChatID)
+	} else {
+		e.ChatsChanged(msg.ChatID)
+	}
 }
 
 // sendSafely: a bug in one network's code fails that one message, with a reason, instead of taking
@@ -572,6 +607,6 @@ func (o *outbox) retry(ctx context.Context, messageID int64) error {
 		payload = string(b)
 	}
 	_ = o.e.store.SetMessageStatus(ctx, messageID, "sending", "", "", 0)
-	o.e.ChatsChanged(m.ChatID)
+	o.e.ChatsChangedNow(m.ChatID)
 	return o.put(ctx, store.OutboxItem{MessageID: messageID, AccountID: chat.AccountID, NotBefore: time.Now().UnixMilli(), Payload: payload})
 }

@@ -465,7 +465,14 @@ enum BrowserSitePolicy {
     /// the lean setting, layout or Studio mode. YouTube keeps that choice in its own account
     /// preferences with no page call to change it (its `updateCinematicSettings` only shows or hides
     /// the menu row), so the glow's layers are taken off the page instead.
-    static let youTubeDefaultsCSS = "#cinematics, #cinematics-container, #cinematics-full-bleed-container, .ytp-cinematics { display: none !important; }"
+    static let youTubeDefaultsCSS = "#cinematics, #cinematics-container, #cinematics-full-bleed-container, .ytp-cinematics { display: none !important; } " + youTubeWideVideoCSS
+
+    /// Cinema-shaped videos (about 2.4:1): YouTube keeps the player at least 380 px tall, so it asks for
+    /// a left column over 900 px wide. Next to the queue that is wider than the tab: the title was cut
+    /// off on the left and the page scrolled sideways (2026-12-26). A lower smallest height lets the
+    /// column shrink, and YouTube sizes the player from the same number. Other shapes are left alone.
+    static let youTubeWideVideoCSS = "html body ytd-watch-flexy[is-extra-wide-video_] { --ytd-watch-flexy-min-player-height: 240px !important; } "
+        + "html body ytd-watch-flexy[is-extra-wide-video_][is-two-columns_] #columns, html body ytd-watch-flexy[is-extra-wide-video_][is-two-columns_] #primary { min-width: 0 !important; }"
 
     /// Runs on every YouTube page, in every mode:
     /// 1. keeps the ambient glow off (the style above, put back if YouTube's page swap drops it);
@@ -555,16 +562,17 @@ enum BrowserSitePolicy {
         }
         return base + """
         body:not(.frequency-has-queue) #secondary { display: none !important; }
-        body.frequency-has-queue #secondary { display: block !important; }
+        /* In a narrow window YouTube moves the queue under the video; an empty right column would push the page sideways. */
+        body.frequency-has-queue ytd-watch-flexy[is-two-columns_] #secondary { display: block !important; }
+        ytd-watch-flexy:not([is-two-columns_]) #secondary { display: none !important; }
         #secondary ytd-watch-next-secondary-results-renderer,
         #secondary ytd-compact-video-renderer,
         #secondary yt-lockup-view-model,
         #secondary ytd-item-section-renderer#related,
         #secondary ytd-reel-shelf-renderer,
         #secondary ytd-rich-shelf-renderer { display: none !important; }
-        #secondary-inner > ytd-playlist-panel-renderer,
-        #secondary ytd-playlist-panel-renderer,
-        #below ytd-playlist-panel-renderer { display: block !important; }
+        body.frequency-has-queue #secondary ytd-playlist-panel-renderer,
+        body.frequency-has-queue #below ytd-playlist-panel-renderer { display: block !important; }
         ytd-watch-flexy #primary { max-width: none !important; }
         ytd-watch-flexy #primary-inner { max-width: 1280px; margin-left: 0 !important; margin-right: 0 !important; }
         """

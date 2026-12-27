@@ -80,11 +80,19 @@ type Store struct {
 	// number to the next message, and everything filed under it (an upload, a preview) with it.
 	lastRemoved atomic.Int64
 
-	stmtInsertMsg          *sql.Stmt
-	stmtChatFromMe         *sql.Stmt
-	stmtChatIncoming       *sql.Stmt
-	stmtChatIncomingUnarch *sql.Stmt
-	stmtChatLookup         *sql.Stmt
+	stmtInsertMsg            *sql.Stmt
+	stmtChatFromMe           *sql.Stmt
+	stmtChatFromMeClearDraft *sql.Stmt
+	stmtChatIncoming         *sql.Stmt
+	stmtChatIncomingUnarch   *sql.Stmt
+	stmtChatLookup           *sql.Stmt
+	stmtChatByID             *sql.Stmt
+	stmtAccountByID          *sql.Stmt
+	stmtInsertOutgoingMsg    *sql.Stmt
+	stmtPutOutbox            *sql.Stmt
+	stmtDeleteOutbox         *sql.Stmt
+	stmtInsertRateEvent      *sql.Stmt
+	stmtMarkSent             *sql.Stmt
 }
 
 const (
@@ -93,9 +101,17 @@ const (
 		VALUES (CASE WHEN ?1 >= (SELECT COALESCE(MAX(id), 0) FROM messages) AND ?1 > 0 THEN ?1 + 1 END, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT (chat_id, remote_id) WHERE remote_id IS NOT NULL DO NOTHING
 		RETURNING id`
+	sqlInsertOutgoingMsg = `
+		INSERT INTO messages (id, chat_id, remote_id, sender_id, sender_name, is_from_me, ts, kind, body, reply_to, status, queued_until)
+		VALUES (CASE WHEN ?1 >= (SELECT COALESCE(MAX(id), 0) FROM messages) AND ?1 > 0 THEN ?1 + 1 END, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+		RETURNING id`
 	sqlChatFromMe = `
 		UPDATE chats SET last_ts = MAX(last_ts, ?), last_preview = CASE WHEN ? >= last_ts THEN ? ELSE last_preview END,
 			last_sender = '', last_from_me = 1, has_contacted = 1, unread = 0, marked_unread = 0
+		WHERE id = ?`
+	sqlChatFromMeClearDraft = `
+		UPDATE chats SET last_ts = MAX(last_ts, ?), last_preview = CASE WHEN ? >= last_ts THEN ? ELSE last_preview END,
+			last_sender = '', last_from_me = 1, has_contacted = 1, unread = 0, marked_unread = 0, draft = ''
 		WHERE id = ?`
 	sqlChatIncoming = `
 		UPDATE chats SET last_ts = MAX(last_ts, ?), last_preview = CASE WHEN ? >= last_ts THEN ? ELSE last_preview END,
@@ -106,7 +122,15 @@ const (
 			last_sender = ?, last_from_me = 0, unread = unread + 1,
 			archived = CASE WHEN low_priority = 0 THEN 0 ELSE archived END
 		WHERE id = ?`
-	sqlChatLookup = `SELECT id, kind, title FROM chats WHERE account_id = ? AND remote_id = ?`
+	sqlChatLookup      = `SELECT id, kind, title FROM chats WHERE account_id = ? AND remote_id = ?`
+	sqlChatByID        = `SELECT id, account_id, remote_id, kind, title, has_contacted FROM chats WHERE id = ?`
+	sqlAccountByID     = `SELECT id, network, remote_id, display_name, space, enabled, state, state_detail, config FROM accounts WHERE id = ?`
+	sqlPutOutbox       = `
+		INSERT INTO outbox (message_id, account_id, not_before, attempts, payload) VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT (message_id) DO UPDATE SET not_before = excluded.not_before, attempts = excluded.attempts, payload = excluded.payload`
+	sqlDeleteOutbox    = `DELETE FROM outbox WHERE message_id = ?`
+	sqlInsertRateEvent = `INSERT INTO ratelimit_events (account_id, bucket, ts) VALUES (?, ?, ?)`
+	sqlMarkSent        = `UPDATE messages SET status = 'sent', remote_id = COALESCE(?, remote_id), error = '', queued_until = 0 WHERE id = ?`
 )
 
 func New(path string, key []byte) (*Store, error) {
@@ -142,32 +166,47 @@ func New(path string, key []byte) (*Store, error) {
 		n, _ := strconv.ParseInt(v, 10, 64)
 		s.lastRemoved.Store(n)
 	}
-	prep := func(q string) (*sql.Stmt, error) { return db.Prepare(q) }
-	if s.stmtInsertMsg, err = prep(sqlInsertMsg); err != nil {
-		s.Close()
-		return nil, err
+	prep := func(dst **sql.Stmt, q string) error {
+		st, perr := db.Prepare(q)
+		if perr != nil {
+			return perr
+		}
+		*dst = st
+		return nil
 	}
-	if s.stmtChatFromMe, err = prep(sqlChatFromMe); err != nil {
-		s.Close()
-		return nil, err
-	}
-	if s.stmtChatIncoming, err = prep(sqlChatIncoming); err != nil {
-		s.Close()
-		return nil, err
-	}
-	if s.stmtChatIncomingUnarch, err = prep(sqlChatIncomingUnarch); err != nil {
-		s.Close()
-		return nil, err
-	}
-	if s.stmtChatLookup, err = prep(sqlChatLookup); err != nil {
-		s.Close()
-		return nil, err
+	for _, pair := range []struct {
+		dst **sql.Stmt
+		q   string
+	}{
+		{&s.stmtInsertMsg, sqlInsertMsg},
+		{&s.stmtChatFromMe, sqlChatFromMe},
+		{&s.stmtChatFromMeClearDraft, sqlChatFromMeClearDraft},
+		{&s.stmtChatIncoming, sqlChatIncoming},
+		{&s.stmtChatIncomingUnarch, sqlChatIncomingUnarch},
+		{&s.stmtChatLookup, sqlChatLookup},
+		{&s.stmtChatByID, sqlChatByID},
+		{&s.stmtAccountByID, sqlAccountByID},
+		{&s.stmtInsertOutgoingMsg, sqlInsertOutgoingMsg},
+		{&s.stmtPutOutbox, sqlPutOutbox},
+		{&s.stmtDeleteOutbox, sqlDeleteOutbox},
+		{&s.stmtInsertRateEvent, sqlInsertRateEvent},
+		{&s.stmtMarkSent, sqlMarkSent},
+	} {
+		if err := prep(pair.dst, pair.q); err != nil {
+			s.Close()
+			return nil, err
+		}
 	}
 	return s, nil
 }
 
 func (s *Store) Close() error {
-	for _, st := range []*sql.Stmt{s.stmtInsertMsg, s.stmtChatFromMe, s.stmtChatIncoming, s.stmtChatIncomingUnarch, s.stmtChatLookup} {
+	for _, st := range []*sql.Stmt{
+		s.stmtInsertMsg, s.stmtChatFromMe, s.stmtChatFromMeClearDraft, s.stmtChatIncoming,
+		s.stmtChatIncomingUnarch, s.stmtChatLookup, s.stmtChatByID, s.stmtAccountByID,
+		s.stmtInsertOutgoingMsg, s.stmtPutOutbox, s.stmtDeleteOutbox, s.stmtInsertRateEvent,
+		s.stmtMarkSent,
+	} {
 		if st != nil {
 			_ = st.Close()
 		}
@@ -176,6 +215,13 @@ func (s *Store) Close() error {
 		_, _ = s.DB.Exec(`PRAGMA optimize`)
 	}
 	return s.DB.Close()
+}
+
+// ShrinkMemory asks SQLite to release unused page-cache pages back to the allocator.
+func (s *Store) ShrinkMemory(ctx context.Context) {
+	if s != nil && s.DB != nil {
+		_, _ = s.DB.ExecContext(ctx, `PRAGMA shrink_memory`)
+	}
 }
 
 func Now() int64 { return time.Now().UnixMilli() }
@@ -222,8 +268,13 @@ func (s *Store) Accounts(ctx context.Context) ([]Account, error) {
 
 func (s *Store) Account(ctx context.Context, id int64) (Account, error) {
 	var a Account
-	err := s.DB.QueryRowContext(ctx, `SELECT id, network, remote_id, display_name, space, enabled, state, state_detail, config FROM accounts WHERE id = ?`, id).
-		Scan(&a.ID, &a.Network, &a.RemoteID, &a.DisplayName, &a.Space, &a.Enabled, &a.State, &a.StateDetail, &a.Config)
+	var row *sql.Row
+	if s.stmtAccountByID != nil {
+		row = s.stmtAccountByID.QueryRowContext(ctx, id)
+	} else {
+		row = s.DB.QueryRowContext(ctx, sqlAccountByID, id)
+	}
+	err := row.Scan(&a.ID, &a.Network, &a.RemoteID, &a.DisplayName, &a.Space, &a.Enabled, &a.State, &a.StateDetail, &a.Config)
 	return a, err
 }
 
@@ -307,8 +358,13 @@ func (s *Store) UpsertChat(ctx context.Context, accountID int64, c ChatInfo) (in
 
 func (s *Store) Chat(ctx context.Context, id int64) (Chat, error) {
 	var c Chat
-	err := s.DB.QueryRowContext(ctx, `SELECT id, account_id, remote_id, kind, title, has_contacted FROM chats WHERE id = ?`, id).
-		Scan(&c.ID, &c.AccountID, &c.RemoteID, &c.Kind, &c.Title, &c.HasContacted)
+	var row *sql.Row
+	if s.stmtChatByID != nil {
+		row = s.stmtChatByID.QueryRowContext(ctx, id)
+	} else {
+		row = s.DB.QueryRowContext(ctx, sqlChatByID, id)
+	}
+	err := row.Scan(&c.ID, &c.AccountID, &c.RemoteID, &c.Kind, &c.Title, &c.HasContacted)
 	return c, err
 }
 
@@ -588,24 +644,158 @@ func (s *Store) UpgradeOutgoing(ctx context.Context, chatID int64, status string
 
 // ---- outbox ----
 
+// OutboxItem is a pending outgoing message. Msg and ChatRemoteID are optional in-memory hints
+// populated on fresh sends so delivery skips redundant SQLite lookups.
 type OutboxItem struct {
-	MessageID int64
+	MessageID    int64
+	AccountID    int64
+	NotBefore    int64
+	Attempts     int
+	Payload      string
+	Msg          *Message
+	ChatRemoteID string
+}
+
+// RateLimitEvent is a rate-limit timestamp persisted atomically with an outgoing message.
+type RateLimitEvent struct {
 	AccountID int64
-	NotBefore int64
-	Attempts  int
-	Payload   string
+	Bucket    string
+	TS        int64
+}
+
+// InsertOutgoingMessage atomically inserts an outgoing message (including queued_until),
+// updates the chat summary (optionally clearing draft), inserts an outbox row when outbox != nil,
+// and persists any rate-limit events, all in a single SQLite transaction.
+func (s *Store) InsertOutgoingMessage(ctx context.Context, m Message, queuedUntil int64, clearDraft bool, outbox *OutboxItem, rateEvents ...RateLimitEvent) (int64, error) {
+	if m.Kind == "" {
+		m.Kind = "text"
+	}
+	if m.Status == "" {
+		m.Status = "sending"
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var id int64
+	if s.stmtInsertOutgoingMsg != nil {
+		st := tx.StmtContext(ctx, s.stmtInsertOutgoingMsg)
+		defer st.Close()
+		err = st.QueryRowContext(ctx,
+			s.lastRemoved.Load(), m.ChatID, nullable(m.RemoteID), m.SenderID, m.SenderName, m.TS, m.Kind, m.Body, nullable(m.ReplyTo), m.Status, queuedUntil).Scan(&id)
+	} else {
+		err = tx.QueryRowContext(ctx, sqlInsertOutgoingMsg,
+			s.lastRemoved.Load(), m.ChatID, nullable(m.RemoteID), m.SenderID, m.SenderName, m.TS, m.Kind, m.Body, nullable(m.ReplyTo), m.Status, queuedUntil).Scan(&id)
+	}
+	if err != nil {
+		return 0, err
+	}
+	preview := previewOf(m)
+	if clearDraft {
+		if s.stmtChatFromMeClearDraft != nil {
+			st := tx.StmtContext(ctx, s.stmtChatFromMeClearDraft)
+			defer st.Close()
+			_, err = st.ExecContext(ctx, m.TS, m.TS, preview, m.ChatID)
+		} else {
+			_, err = tx.ExecContext(ctx, sqlChatFromMeClearDraft, m.TS, m.TS, preview, m.ChatID)
+		}
+	} else if s.stmtChatFromMe != nil {
+		st := tx.StmtContext(ctx, s.stmtChatFromMe)
+		defer st.Close()
+		_, err = st.ExecContext(ctx, m.TS, m.TS, preview, m.ChatID)
+	} else {
+		_, err = tx.ExecContext(ctx, sqlChatFromMe, m.TS, m.TS, preview, m.ChatID)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if outbox != nil {
+		outbox.MessageID = id
+		if s.stmtPutOutbox != nil {
+			st := tx.StmtContext(ctx, s.stmtPutOutbox)
+			defer st.Close()
+			_, err = st.ExecContext(ctx, id, outbox.AccountID, outbox.NotBefore, outbox.Attempts, outbox.Payload)
+		} else {
+			_, err = tx.ExecContext(ctx, sqlPutOutbox, id, outbox.AccountID, outbox.NotBefore, outbox.Attempts, outbox.Payload)
+		}
+		if err != nil {
+			return 0, err
+		}
+	}
+	if len(rateEvents) > 0 {
+		var rateStmt *sql.Stmt
+		if s.stmtInsertRateEvent != nil {
+			rateStmt = tx.StmtContext(ctx, s.stmtInsertRateEvent)
+			defer rateStmt.Close()
+		}
+		for _, ev := range rateEvents {
+			if rateStmt != nil {
+				_, err = rateStmt.ExecContext(ctx, ev.AccountID, ev.Bucket, ev.TS)
+			} else {
+				_, err = tx.ExecContext(ctx, sqlInsertRateEvent, ev.AccountID, ev.Bucket, ev.TS)
+			}
+			if err != nil {
+				return 0, err
+			}
+		}
+	}
+	return id, tx.Commit()
+}
+
+// MarkSentAndDeleteOutbox atomically marks a message as sent and removes its outbox row
+// in a single transaction, falling back to an empty remote_id if a duplicate constraint fires.
+func (s *Store) MarkSentAndDeleteOutbox(ctx context.Context, messageID int64, remoteID string) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if s.stmtMarkSent != nil {
+		st := tx.StmtContext(ctx, s.stmtMarkSent)
+		defer st.Close()
+		_, err = st.ExecContext(ctx, nullable(remoteID), messageID)
+	} else {
+		_, err = tx.ExecContext(ctx, sqlMarkSent, nullable(remoteID), messageID)
+	}
+	if err != nil {
+		if remoteID != "" && (strings.Contains(err.Error(), "UNIQUE") || strings.Contains(err.Error(), "constraint")) {
+			if _, err2 := tx.ExecContext(ctx, `
+				UPDATE messages SET status = 'sent', error = '', queued_until = 0 WHERE id = ?`, messageID); err2 != nil {
+				return err2
+			}
+		} else {
+			return err
+		}
+	}
+	if s.stmtDeleteOutbox != nil {
+		st := tx.StmtContext(ctx, s.stmtDeleteOutbox)
+		defer st.Close()
+		_, err = st.ExecContext(ctx, messageID)
+	} else {
+		_, err = tx.ExecContext(ctx, sqlDeleteOutbox, messageID)
+	}
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) PutOutbox(ctx context.Context, it OutboxItem) error {
-	_, err := s.DB.ExecContext(ctx, `
-		INSERT INTO outbox (message_id, account_id, not_before, attempts, payload) VALUES (?, ?, ?, ?, ?)
-		ON CONFLICT (message_id) DO UPDATE SET not_before = excluded.not_before, attempts = excluded.attempts, payload = excluded.payload`,
-		it.MessageID, it.AccountID, it.NotBefore, it.Attempts, it.Payload)
+	if s.stmtPutOutbox != nil {
+		_, err := s.stmtPutOutbox.ExecContext(ctx, it.MessageID, it.AccountID, it.NotBefore, it.Attempts, it.Payload)
+		return err
+	}
+	_, err := s.DB.ExecContext(ctx, sqlPutOutbox, it.MessageID, it.AccountID, it.NotBefore, it.Attempts, it.Payload)
 	return err
 }
 
 func (s *Store) DeleteOutbox(ctx context.Context, messageID int64) error {
-	_, err := s.DB.ExecContext(ctx, `DELETE FROM outbox WHERE message_id = ?`, messageID)
+	if s.stmtDeleteOutbox != nil {
+		_, err := s.stmtDeleteOutbox.ExecContext(ctx, messageID)
+		return err
+	}
+	_, err := s.DB.ExecContext(ctx, sqlDeleteOutbox, messageID)
 	return err
 }
 

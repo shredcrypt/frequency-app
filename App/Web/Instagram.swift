@@ -60,6 +60,7 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
     @ObservationIgnored private(set) var webViews: [UUID: WKWebView] = [:]
     @ObservationIgnored private var viewToProfile: [ObjectIdentifier: UUID] = [:]
     @ObservationIgnored private var lastShown: [UUID: Date] = [:]
+    private static let maxLiveProfiles = 4
     @ObservationIgnored private var lastSend: [UUID: Date] = [:]
     @ObservationIgnored private var lastRich: [UUID: Date] = [:]
     @ObservationIgnored private var countNotice: [UUID: DispatchWorkItem] = [:]
@@ -90,7 +91,10 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
         super.init()
         if let d = UserDefaults.standard.data(forKey: "ig.profiles"), let p = try? JSONDecoder().decode([IGProfile].self, from: d) { profiles = p }
         let src = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
-        src.setEventHandler { [weak self] in self?.sleepLeastRecent() }
+        src.setEventHandler { [weak self, weak src] in
+            guard let self, let src else { return }
+            self.handleMemoryPressure(critical: src.data.contains(.critical))
+        }
         src.resume()
         pressure = src
         Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
@@ -816,7 +820,26 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
         viewToProfile[ObjectIdentifier(wv)] = id
         liveIDs.insert(id)
         lastShown[id] = Date()
+        enforceLiveProfileLimit(excluding: id)
         return wv
+    }
+
+    /// Caps concurrent live profile WebViews to keep memory bounded while sparing visible
+    /// profiles and any profile with held outgoing messages.
+    private func enforceLiveProfileLimit(excluding keepID: UUID?) {
+        guard !FlowMode.shared.on, webViews.count > Self.maxLiveProfiles else { return }
+        let candidates = webViews.keys
+            .filter { id in
+                id != keepID && id != visible
+                    && !StudioMode.shared.isVisibleOnScreen(.instagram(id))
+                    && (held[id]?.isEmpty ?? true)
+            }
+            .sorted { (lastShown[$0] ?? .distantPast) < (lastShown[$1] ?? .distantPast) }
+        var excess = webViews.count - Self.maxLiveProfiles
+        for id in candidates where excess > 0 {
+            sleep(id)
+            excess -= 1
+        }
     }
 
     /// Loads an address in a page that uses its own tunnel, after the empty page proved that nothing can go around the tunnel.
@@ -915,6 +938,7 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
         wv.uiDelegate = nil
         wv.removeFromSuperview()
         liveIDs.remove(id)
+        MemoryTrim.soon(after: 0.5)
     }
 
     func shown(_ id: UUID?) {
@@ -927,6 +951,7 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
         }
         if let id {
             lastShown[id] = Date()
+            enforceLiveProfileLimit(excluding: id)
             webViews[id]?.unlockPageMedia()
             if let list = held[id], !list.isEmpty { schedule(id) }
         }
@@ -950,12 +975,18 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
         TunnelManager.shared.release(tunnelID: tid, lease: Self.tabLease(id))
     }
 
-    private func sleepLeastRecent() {
+    private func handleMemoryPressure(critical: Bool) {
         guard !FlowMode.shared.on else { return } // Keep Everything Loaded: pages stay live
         let candidates = webViews.keys
-            .filter { $0 != visible && !StudioMode.shared.isVisibleOnScreen(.instagram($0)) }
+            .filter {
+                $0 != visible
+                    && !StudioMode.shared.isVisibleOnScreen(.instagram($0))
+                    && (critical || (held[$0]?.isEmpty ?? true))
+            }
             .sorted { (lastShown[$0] ?? .distantPast) < (lastShown[$1] ?? .distantPast) }
-        if let first = candidates.first { sleep(first) }
+        guard !candidates.isEmpty else { return }
+        let count = critical ? candidates.count : max(1, candidates.count / 2)
+        for id in candidates.prefix(count) { sleep(id) }
     }
 
     private func idleSleep() {
@@ -1123,7 +1154,9 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
       } else if (document.head) {
         new MutationObserver(count).observe(document.head, { subtree: true, childList: true });
       }
-      setInterval(count, 5000); count();
+      setInterval(() => { if (!document.hidden) count(); }, 30000);
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) count(); });
+      count();
       document.addEventListener('__fq_n', (e) => { try { const n = JSON.parse(e.detail || '{}'); post({ notify: n }); } catch (x) {} });
       document.addEventListener('__fq_dl', (e) => { try { const d = JSON.parse(e.detail || '{}'); if (d && Array.isArray(d.items)) post({ download: d }); } catch (x) {} });
       const io = new IntersectionObserver((es) => es.forEach((e) => { if (!e.isIntersecting && !e.target.paused) e.target.pause(); }));
@@ -1161,7 +1194,9 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
       } else if (document.head) {
         new MutationObserver(count).observe(document.head, { subtree: true, childList: true });
       }
-      setInterval(count, 4000); count();
+      setInterval(() => { if (!document.hidden) count(); }, 30000);
+      document.addEventListener('visibilitychange', () => { if (!document.hidden) count(); });
+      count();
       document.addEventListener('__fq_n', (e) => { try { const n = JSON.parse(e.detail || '{}'); post({ notify: n }); } catch (x) {} });
 
       window.__fqAllow = true;

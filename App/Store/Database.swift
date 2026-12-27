@@ -113,6 +113,18 @@ final class Database: @unchecked Sendable {
         }
     }
 
+    /// Releases unused SQLCipher page cache back to macOS (called on background / memory pressure).
+    func releaseMemory() async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            queue.async { [self] in
+                if let db = self.db {
+                    sqlite3_db_release_memory(db)
+                }
+                cont.resume()
+            }
+        }
+    }
+
     /// Logs once when an older pre-v6 database falls back to label-LIKE mail queries.
     func noteLegacyMailFallbackIfNeeded() {
         onQueue {

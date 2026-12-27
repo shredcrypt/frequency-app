@@ -94,16 +94,41 @@ enum MemoryTrim {
     @MainActor private static var pendingKind: Kind?
     @MainActor private static var worker: Task<Void, Never>?
     @MainActor private static var shuttingDown = false
+    @MainActor private static var lastCoreTrim: TimeInterval = -.infinity
+    @MainActor private static var lastPressureTrim: TimeInterval = -.infinity
 
     @MainActor static func soon(after seconds: Double = 1.5) {
         guard !shuttingDown, !FlowMode.shared.on else { return } // Keep Everything Loaded: don't hand memory back
         schedule(after: seconds, kind: .soon)
     }
 
-    /// You switched to another app: drop the decoded-image cache too, then trim.
+    /// You switched to another app: drop the decoded-image cache, SQLCipher page cache, and Go core heap too.
     @MainActor static func background() {
         guard !shuttingDown, !FlowMode.shared.on else { return } // pages and images stay warm on purpose
         schedule(after: 5, kind: .background)
+    }
+
+    /// Immediate trim under macOS memory pressure (reclaims caches in both the Swift UI and Go core).
+    @MainActor static func pressure() {
+        guard !shuttingDown, !FlowMode.shared.on else { return }
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        guard nowUptime - lastPressureTrim >= 5 else { return }
+        lastPressureTrim = nowUptime
+        pending?.cancel()
+        pending = nil
+        pendingKind = nil
+        trimCoreIfDue(minInterval: 10)
+        let db = AppModel.shared.db
+        let previous = worker
+        worker = Task.detached(priority: .utility) {
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            await Thumbnails.shared.clear()
+            URLCache.shared.removeAllCachedResponses()
+            await db?.releaseMemory()
+            guard !Task.isCancelled else { return }
+            now()
+        }
     }
 
     @MainActor static func cancelBackground() {
@@ -123,6 +148,15 @@ enum MemoryTrim {
         worker = nil
     }
 
+    @MainActor private static func trimCoreIfDue(minInterval: TimeInterval) {
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        guard nowUptime - lastCoreTrim >= minInterval, AppModel.shared.core.isReady else { return }
+        lastCoreTrim = nowUptime
+        Task(priority: .utility) {
+            _ = try? await AppModel.shared.core.call("memory.trim", [:])
+        }
+    }
+
     @MainActor private static func schedule(after seconds: Double, kind: Kind) {
         pending?.cancel()
         pendingKind = kind
@@ -133,12 +167,18 @@ enum MemoryTrim {
             if kind == .background, NSApp?.isActive == true { return }
             pending = nil
             pendingKind = nil
+            let db = kind == .background ? AppModel.shared.db : nil
+            if kind == .background {
+                trimCoreIfDue(minInterval: 30)
+            }
             let previous = worker
             worker = Task.detached(priority: .utility) {
                 await previous?.value
                 guard !Task.isCancelled else { return }
                 if kind == .background {
                     await Thumbnails.shared.clear()
+                    URLCache.shared.removeAllCachedResponses()
+                    await db?.releaseMemory()
                 }
                 guard !Task.isCancelled else { return }
                 now()

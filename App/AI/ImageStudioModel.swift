@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ImageIO
 import UniformTypeIdentifiers
 
 struct ImageStudioModelOption: Identifiable, Hashable {
@@ -88,7 +89,9 @@ final class ImageStudioStore {
 
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var runTask: Task<Void, Never>?
+    @ObservationIgnored private var imageLoadTask: Task<Void, Never>?
     @ObservationIgnored private var startedAt: Date?
+    @ObservationIgnored private var imageLoadGen = 0
 
     enum ErrorAction: Equatable {
         case openKeySettings
@@ -128,6 +131,9 @@ final class ImageStudioStore {
     func windowClosed() {
         runTask?.cancel()
         runTask = nil
+        imageLoadTask?.cancel()
+        imageLoadTask = nil
+        imageLoadGen &+= 1
         stopTimer()
         running = false
         statusText = ""
@@ -478,22 +484,24 @@ final class ImageStudioStore {
 
                 if Task.isCancelled { return }
                 let cost = ((json["usage"] as? [String: Any])?["cost"] as? NSNumber)?.doubleValue
-                let finalImage = NSImage(contentsOf: cleaned.url)
+                let outputURL = cleaned.url
+                let (fullImage, thumbImage) = await Self.loadImageAndThumb(at: outputURL, maxThumbPixel: 480)
+                if Task.isCancelled { return }
                 let item = ImageStudioHistoryItem(
                     id: id,
-                    downloadsURL: cleaned.url,
+                    downloadsURL: outputURL,
                     prompt: trimmedPrompt,
                     model: modelID,
                     aspectRatio: aspect,
                     resolution: res,
                     cost: cost,
                     createdAt: Date(),
-                    image: finalImage,
+                    image: thumbImage ?? fullImage,
                     sourceImage: refSnapshot.first?.preview,
                     cleanedFormat: cleaned.formatName
                 )
                 self.history.insert(item, at: 0)
-                self.selectHistoryItem(item)
+                self.selectHistoryItem(item, fullImage: fullImage)
                 AppLog.write("image-studio: generated & auto-cleaned to Downloads model=\(modelID) refs=\(refSnapshot.count) cost=\(cost ?? -1)")
             } catch {
                 if !Task.isCancelled {
@@ -505,13 +513,84 @@ final class ImageStudioStore {
         }
     }
 
+    nonisolated private static func decodeFullImage(from src: CGImageSource) -> NSImage? {
+        let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+        let orient = (props?[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        if orient != 1,
+           let w = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+           let h = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+           max(w, h) > 0 {
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(w, h),
+                kCGImageSourceShouldCacheImmediately: true,
+            ]
+            if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+                return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            }
+        }
+        let opts: [CFString: Any] = [kCGImageSourceShouldCacheImmediately: true]
+        guard let cg = CGImageSourceCreateImageAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+    }
+
+    nonisolated private static func loadImageAndThumb(at url: URL, maxThumbPixel: Int) async -> (full: NSImage?, thumb: NSImage?) {
+        guard !Task.isCancelled else { return (nil, nil) }
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            guard !Task.isCancelled else { return (nil, nil) }
+            let img = NSImage(contentsOf: url)
+            return (img, img)
+        }
+        let full = decodeFullImage(from: src)
+        guard !Task.isCancelled else { return (nil, nil) }
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxThumbPixel,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        let thumb: NSImage?
+        if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) {
+            thumb = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+        } else {
+            thumb = full
+        }
+        return (full, thumb)
+    }
+
+    nonisolated private static func loadImage(at url: URL) async -> NSImage? {
+        guard !Task.isCancelled else { return nil }
+        if let src = CGImageSourceCreateWithURL(url as CFURL, nil), !Task.isCancelled,
+           let img = decodeFullImage(from: src) {
+            return img
+        }
+        guard !Task.isCancelled else { return nil }
+        return NSImage(contentsOf: url)
+    }
+
     // MARK: - In-memory session history
 
-    func selectHistoryItem(_ item: ImageStudioHistoryItem) {
+    func selectHistoryItem(_ item: ImageStudioHistoryItem, fullImage: NSImage? = nil) {
         selectedItemID = item.id
         errorMessage = nil
         errorAction = nil
-        currentImage = item.image ?? NSImage(contentsOf: item.downloadsURL)
+        imageLoadTask?.cancel()
+        imageLoadTask = nil
+        imageLoadGen &+= 1
+        let gen = imageLoadGen
+        if let fullImage {
+            currentImage = fullImage
+        } else {
+            currentImage = item.image
+            let url = item.downloadsURL
+            let itemID = item.id
+            imageLoadTask = Task(priority: .userInitiated) { @MainActor [weak self] in
+                let loaded = await Self.loadImage(at: url)
+                guard !Task.isCancelled, let self, self.imageLoadGen == gen, self.selectedItemID == itemID, let loaded else { return }
+                self.currentImage = loaded
+            }
+        }
         currentSourceImage = item.sourceImage
         if currentSourceImage == nil {
             compareMode = false

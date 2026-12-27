@@ -80,6 +80,7 @@ final class AppModel {
     @ObservationIgnored private var pendingChangedChatIDs = Set<Int64>()
     @ObservationIgnored private var pendingChatsChangedFlag = false
     @ObservationIgnored private var lastChatsChangedFlush: TimeInterval = 0
+    @ObservationIgnored private var nextOptimisticID: Int64 = -1
     var notice: String?
     var startupError: String?
     var unreadTotal = 0
@@ -419,7 +420,7 @@ final class AppModel {
         }
     }
 
-    func reloadChats(clearSelectionIfStill priorSelection: Int64? = nil) {
+    func reloadChats(clearSelectionIfStill priorSelection: Int64? = nil, notifyClearIDs: Set<Int64> = []) {
         guard let db else { return }
         chatsLoadGen &+= 1
         let gen = chatsLoadGen
@@ -427,22 +428,71 @@ final class AppModel {
         let activeMailCategory = isMailInboxFilter ? mailCategory : .all
         let limit = chatLimit
         let workOnly = workMode
+        var cachedUnread: [Int64: Bool] = [:]
+        if !notifyClearIDs.isEmpty {
+            cachedUnread.reserveCapacity(notifyClearIDs.count)
+            for id in notifyClearIDs {
+                if let c = chatsByID[id] { cachedUnread[id] = c.isUnread }
+            }
+        }
         if !currentFilter.isChatFilter {
             if !chats.isEmpty { chats = [] }
-            refreshBadge()
+            if notifyClearIDs.isEmpty {
+                refreshBadge()
+                return
+            }
+            badgeLoadGen &+= 1
+            let bGen = badgeLoadGen
+            Task { @MainActor [weak self] in
+                let (summary, clearNotifIDs) = await db.read { d -> ((unreadTotal: Int, mailUnread: Int, lowPriorityUnread: Int, unreadByAccount: [Int64: Int]), [Int64]) in
+                    let sum = d.badgeSummary(workOnly: workOnly)
+                    let toClear = Self.notificationsToClear(in: d, ids: notifyClearIDs, cachedUnread: cachedUnread)
+                    return (sum, toClear)
+                }
+                guard let self else { return }
+                for id in clearNotifIDs { Notifier.shared.clear(chatID: id) }
+                if self.badgeLoadGen == bGen { self.applyBadgeSummary(summary) }
+            }
             return
         }
         Task { @MainActor [weak self] in
-            let (next, summary) = await db.read { d in
-                (d.chats(filter: currentFilter, mailCategory: activeMailCategory, limit: limit), d.badgeSummary(workOnly: workOnly))
+            let (next, summary, clearNotifIDs) = await db.read { d -> ([ChatRow], (unreadTotal: Int, mailUnread: Int, lowPriorityUnread: Int, unreadByAccount: [Int64: Int]), [Int64]) in
+                let loaded = d.chats(filter: currentFilter, mailCategory: activeMailCategory, limit: limit)
+                let sum = d.badgeSummary(workOnly: workOnly)
+                var toClear: [Int64] = []
+                if !notifyClearIDs.isEmpty {
+                    var loadedUnread: [Int64: Bool] = [:]
+                    loadedUnread.reserveCapacity(notifyClearIDs.count)
+                    for c in loaded where notifyClearIDs.contains(c.id) {
+                        loadedUnread[c.id] = c.isUnread
+                    }
+                    toClear = Self.notificationsToClear(in: d, ids: notifyClearIDs, loadedUnread: loadedUnread, cachedUnread: cachedUnread)
+                }
+                return (loaded, sum, toClear)
             }
-            guard let self, self.chatsLoadGen == gen else { return }
+            guard let self else { return }
+            for id in clearNotifIDs { Notifier.shared.clear(chatID: id) }
+            guard self.chatsLoadGen == gen else { return }
             if self.chats != next { self.chats = next }
             if let prior = priorSelection, self.selectedChatID == prior, self.chatsByID[prior] == nil {
                 self.selectedChatID = nil
             }
             self.applyBadgeSummary(summary)
         }
+    }
+
+    private nonisolated static func notificationsToClear(in db: Database, ids: Set<Int64>, loadedUnread: [Int64: Bool] = [:], cachedUnread: [Int64: Bool]) -> [Int64] {
+        var toClear: [Int64] = []
+        for id in ids {
+            if let isUnread = loadedUnread[id] {
+                if !isUnread { toClear.append(id) }
+            } else if let c = db.chat(id) {
+                if !c.isUnread { toClear.append(id) }
+            } else if let isUnread = cachedUnread[id], !isUnread {
+                toClear.append(id)
+            }
+        }
+        return toClear
     }
 
     func refreshBadge() {
@@ -737,36 +787,28 @@ final class AppModel {
 
     private func applyChatsChanged(_ idSet: Set<Int64>, orderedIDs: [Int64]) {
         chatsRevision &+= 1
-        reloadChats()
+        reloadChats(notifyClearIDs: idSet)
         if let sel = selectedChatID, idSet.contains(sel) { reloadMessages() }
         if let db, !idSet.isEmpty {
             let typingIDs = idSet.filter { typing[$0] != nil }
-            let nowMS = Date().timeIntervalSince1970 * 1000
-            let currentSelected = selectedChatID
-            let currentLastMsg = messages.last
-            let cachedByID = chatsByID
-            Task { @MainActor [weak self] in
-                let (clearNotifIDs, clearTypingIDs) = await db.read { d -> ([Int64], [Int64]) in
-                    var toClearNotif: [Int64] = []
-                    for id in idSet {
-                        if let c = d.chat(id), !c.isUnread {
-                            toClearNotif.append(id)
-                        } else if let cached = cachedByID[id], !cached.isUnread {
-                            toClearNotif.append(id)
+            if !typingIDs.isEmpty {
+                let nowMS = Date().timeIntervalSince1970 * 1000
+                let currentSelected = selectedChatID
+                let currentLastMsg = messages.last
+                Task { @MainActor [weak self] in
+                    let clearTypingIDs = await db.read { d -> [Int64] in
+                        var toClearTyping: [Int64] = []
+                        for id in typingIDs {
+                            let last: MessageRow? = (id == currentSelected ? currentLastMsg : nil) ?? d.messages(chatID: id, limit: 1).last
+                            if let last, !last.isFromMe, nowMS - Double(last.ts) < 10_000 {
+                                toClearTyping.append(id)
+                            }
                         }
+                        return toClearTyping
                     }
-                    var toClearTyping: [Int64] = []
-                    for id in typingIDs {
-                        let last: MessageRow? = (id == currentSelected ? currentLastMsg : nil) ?? d.messages(chatID: id, limit: 1).last
-                        if let last, !last.isFromMe, nowMS - Double(last.ts) < 10_000 {
-                            toClearTyping.append(id)
-                        }
-                    }
-                    return (toClearNotif, toClearTyping)
+                    guard let self else { return }
+                    for id in clearTypingIDs { self.typing[id] = nil }
                 }
-                guard let self else { return }
-                for id in clearNotifIDs { Notifier.shared.clear(chatID: id) }
-                for id in clearTypingIDs { self.typing[id] = nil }
             }
         }
         AIOverlay.shared.checkAnswered(orderedIDs)
@@ -1010,8 +1052,40 @@ final class AppModel {
             Task { await sendFiles(files, caption: trimmed, to: chatID, replyTo: replyTo, surface: surface, editedInCard: editedInCard) }
             return
         }
+        var optimisticID: Int64?
+        if chatID == selectedChatID {
+            let tempID = nextOptimisticID
+            nextOptimisticID -= 1
+            optimisticID = tempID
+            messages.append(MessageRow(
+                id: tempID, chatID: chatID, remoteID: nil, senderName: "", isFromMe: true,
+                ts: Int64(Date().timeIntervalSince1970 * 1000), kind: "text", body: trimmed,
+                replyTo: replyTo, status: "sending", queuedUntil: 0, reactions: [], error: ""
+            ))
+        }
         Task {
-            do { try await sendText(trimmed, to: chatID, replyTo: replyTo, surface: surface, editedInCard: editedInCard) } catch {
+            do {
+                let res = try await sendTextResult(trimmed, to: chatID, replyTo: replyTo, surface: surface, editedInCard: editedInCard)
+                if let tempID = optimisticID, chatID == selectedChatID {
+                    if let realID = res.id {
+                        if messages.contains(where: { $0.id == realID }) {
+                            messages.removeAll { $0.id == tempID }
+                        } else if let idx = messages.firstIndex(where: { $0.id == tempID }) {
+                            let m = messages[idx]
+                            let nextStatus = res.queuedUntil > 0 ? "queued" : m.status
+                            messages[idx] = MessageRow(
+                                id: realID, chatID: m.chatID, remoteID: m.remoteID, senderName: m.senderName,
+                                isFromMe: m.isFromMe, ts: m.ts, kind: m.kind, body: m.body,
+                                replyTo: m.replyTo, status: nextStatus, queuedUntil: res.queuedUntil,
+                                reactions: m.reactions, error: m.error
+                            )
+                        }
+                    } else {
+                        messages.removeAll { $0.id == tempID }
+                    }
+                }
+            } catch {
+                if let tempID = optimisticID, chatID == selectedChatID { messages.removeAll { $0.id == tempID } }
                 notice = error.localizedDescription
                 returnedCaption[chatID] = trimmed // back in the message box, so nothing has to be typed again
             }
@@ -1022,12 +1096,18 @@ final class AppModel {
     /// out). Throws, and logs, when the engine didn't take it.
     @discardableResult
     func sendText(_ text: String, to chatID: Int64, replyTo: String? = nil, surface: String, editedInCard: Bool) async throws -> Int64? {
+        try await sendTextResult(text, to: chatID, replyTo: replyTo, surface: surface, editedInCard: editedInCard).id
+    }
+
+    private func sendTextResult(_ text: String, to chatID: Int64, replyTo: String? = nil, surface: String, editedInCard: Bool) async throws -> (id: Int64?, queuedUntil: Int64) {
         var p: [String: Any] = ["chat_id": chatID, "text": text, "surface": surface, "edited_in_card": editedInCard]
         if let replyTo { p["reply_to"] = replyTo }
         do {
             let r = try await core.call("chat.send", p) as? [String: Any]
             StudioMode.shared.recordReplySent()
-            return (r?["message_id"] as? NSNumber)?.int64Value
+            let id = (r?["message_id"] as? NSNumber)?.int64Value
+            let queuedUntil = (r?["queued_until"] as? NSNumber)?.int64Value ?? 0
+            return (id, queuedUntil)
         } catch {
             AppLog.write("send: chat=\(chatID) from \(surface) wasn't taken: \(error.localizedDescription)")
             throw error
@@ -1083,6 +1163,10 @@ final class AppModel {
 
     /// Stop on a file that is still going up. The message disappears because nobody received it.
     func stopSending(_ messageID: Int64, failed: @escaping () -> Void = {}) {
+        guard messageID > 0 else {
+            failed()
+            return
+        }
         Task {
             do {
                 try await core.call("message.cancel", ["message_id": messageID])
@@ -1158,16 +1242,19 @@ final class AppModel {
     }
 
     func sendNow(_ messageID: Int64) {
+        guard messageID > 0 else { return }
         Task { try? await core.call("message.sendNow", ["message_id": messageID]) }
     }
 
     func react(_ messageID: Int64, _ emoji: String) {
+        guard messageID > 0 else { return }
         Task {
             do { try await core.call("message.react", ["message_id": messageID, "emoji": emoji]) } catch { notice = error.localizedDescription }
         }
     }
 
     func editMessage(_ messageID: Int64, _ text: String) {
+        guard messageID > 0 else { return }
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
         Task {
@@ -1176,6 +1263,7 @@ final class AppModel {
     }
 
     func unsendMessage(_ messageID: Int64) {
+        guard messageID > 0 else { return }
         Task {
             do { try await core.call("message.unsend", ["message_id": messageID]) } catch { notice = error.localizedDescription }
         }
@@ -1183,6 +1271,7 @@ final class AppModel {
 
     /// Puts a message that failed back in the queue. If even that can't be done, say so.
     func retryMessage(_ messageID: Int64) {
+        guard messageID > 0 else { return }
         Task {
             do { try await core.call("message.retry", ["message_id": messageID]) }
             catch {

@@ -12,6 +12,7 @@ enum YouTubeDefaultsCheck {
         guard AppHome.isTestApp(AppHome.bundleID),
               CommandLine.arguments.contains("--check-youtube-defaults") else { return }
         if CommandLine.arguments.contains("--queue-make") { Task { await YouTubeQueueCheck.make() }; return }
+        if CommandLine.arguments.contains("--layout") { Task { await YouTubeQueueCheck.layout() }; return }
         if CommandLine.arguments.contains("--queue-after") { Task { await YouTubeQueueCheck.after() }; return }
         Task { await run() }
     }
@@ -212,6 +213,70 @@ enum YouTubeQueueCheck {
         }
         win.orderOut(nil)
         finish()   // quits the app for real: `--queue-after` is the other side of the restart
+    }
+
+    /// `--layout`: watch pages with and without a queue, wide and normal player, at many window widths.
+    /// Nothing may start left of the page's edge, reach past its right edge, make it scroll sideways,
+    /// or slide under the queue. The first video is cinema-shaped (2.4:1), the second 16:9.
+    static func layout() async {
+        let win = window()
+        let measure = """
+        (() => {
+          const flexy = document.querySelector('ytd-watch-flexy'), wide = document.documentElement.clientWidth;
+          const box = (q) => { const e = flexy.querySelector(q); if (!e || !e.offsetWidth) return null; const r = e.getBoundingClientRect();
+            return { q: q, l: Math.round(r.left + scrollX), r: Math.round(r.right + scrollX), min: getComputedStyle(e).minWidth }; };
+          const boxes = ['#columns', '#primary', '#below', '#movie_player', '#secondary', 'ytd-playlist-panel-renderer#playlist'].map(box).filter(Boolean);
+          const over = document.documentElement.scrollWidth - wide, theater = flexy.hasAttribute('theater');
+          const video = boxes.find(b => b.q === '#movie_player'), side = boxes.find(b => b.q === '#secondary');
+          const under = !!(video && side && !theater && flexy.hasAttribute('is-two-columns_') && video.r > side.l + 1);
+          const ok = !!video && over <= 1 && !under && boxes.every(b => b.l >= -1 && b.r <= wide + 1);
+          return JSON.stringify({ ok: ok, wide: wide, over: over, under: under, theater: theater, cinema: flexy.hasAttribute('is-extra-wide-video_'),
+            queue: boxes.some(b => b.q.includes('playlist')), boxes: boxes.map(b => Object.values(b).join(' ')) });
+        })()
+        """
+        let widths: [CGFloat] = [1470, 1263, 1170, 1050, 1200, 1700]
+        var opened: [String] = []
+        for (video, cinema) in [("M6UNAHx3mtQ", true), ("dQw4w9WgXcQ", false)] {
+            let tab = BrowserModel.shared.newTab(address: "https://www.youtube.com/watch?v=\(video)")
+            opened.append(tab)
+            AppModel.shared.filter = .webPage(tab)
+            let player = YouTubeBrowser.existing(tab)
+            for _ in 0..<60 where !((try? await player?.view?.evaluateJavaScript(
+                "!!(window.__frequencyQueue && document.querySelector('ytd-watch-flexy')?.data && document.querySelector('#movie_player')?.getVideoData?.().video_id)")) as? Bool ?? false) {
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            await run(tab, "document.querySelector('#movie_player').mute()")
+            for queue in cinema ? [false, true] : [true] {
+                if queue {
+                    await run(tab, "window.__frequencyQueue.restore('\(video)', ['\(added[1])'], ['\(added[2])', '\(added[3])'])")
+                    try? await Task.sleep(for: .seconds(3))
+                }
+                for theater in [false, true] {
+                    await run(tab, "if (document.querySelector('ytd-watch-flexy').hasAttribute('theater') !== \(theater)) document.querySelector('.ytp-size-button').click()")
+                    for width in widths {
+                        win.setContentSize(NSSize(width: width, height: 900))
+                        // YouTube re-lays the page a moment after a resize; look until two looks in a row agree.
+                        try? await Task.sleep(for: .milliseconds(700))
+                        var raw = "", last = "", right = false, read: [String: Any] = [:]
+                        for _ in 0..<8 {
+                            raw = (try? await player?.view?.evaluateJavaScript(measure)) as? String ?? "unreadable"
+                            read = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [String: Any] ?? [:]
+                            right = read["ok"] as? Bool == true && read["theater"] as? Bool == theater
+                                && read["queue"] as? Bool == queue && read["cinema"] as? Bool == cinema
+                            if right, raw == last { break }
+                            last = raw
+                            try? await Task.sleep(for: .milliseconds(300))
+                        }
+                        check("layout_\(cinema ? "cinema" : "16x9")_\(queue ? "queue" : "plain")_\(theater ? "wide" : "normal")_\(Int(width))", right,
+                              "page=\(read["wide"] ?? "-") over=\(read["over"] ?? "-") under=\(read["under"] ?? "-") queue=\(read["queue"] ?? "-") theater=\(read["theater"] ?? "-") cinema=\(read["cinema"] ?? "-") on_screen=\(AppModel.shared.filter == .webPage(tab))")
+                        if !right { AppLog.write("check youtube-defaults: queue_boxes \((read["boxes"] as? [String])?.joined(separator: " | ") ?? raw)") }
+                    }
+                }
+            }
+        }
+        for tab in opened { BrowserModel.shared.close(tab) }   // at the end: closing one picks another tab to show
+        win.orderOut(nil)
+        finish()
     }
 
     static func after() async {

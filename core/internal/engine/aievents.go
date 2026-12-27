@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -172,6 +173,8 @@ func (e *Engine) aiEventsInit(ctx context.Context) {
 		}
 	}
 	e.aiPhotosInit(ctx)
+	e.aiInvalidateContacts()
+	e.aiInvalidatePersona()
 	e.aiBackfill(ctx)
 	go func() {
 		n := e.aiSweep(context.Background(), 0)
@@ -182,16 +185,42 @@ func (e *Engine) aiEventsInit(ctx context.Context) {
 }
 
 func (e *Engine) aiPersona(ctx context.Context) aiPersona {
+	e.ai.mu.Lock()
+	if e.ai.cachedPersona != nil {
+		p := *e.ai.cachedPersona
+		e.ai.mu.Unlock()
+		return p
+	}
+	gen := e.ai.personaGen
+	e.ai.mu.Unlock()
 	p := aiPersonaDefault
-	if v, ok, _ := e.store.Setting(ctx, "ai.persona"); ok {
+	v, ok, err := e.store.Setting(ctx, "ai.persona")
+	if err != nil {
+		return p
+	}
+	if ok {
 		_ = json.Unmarshal([]byte(v), &p)
 	}
+	e.ai.mu.Lock()
+	if e.ai.personaGen == gen {
+		copyP := p
+		e.ai.cachedPersona = &copyP
+	}
+	e.ai.mu.Unlock()
 	return p
 }
 
 // aiContactFor finds the saved facts for a chat by its title: an exact name first, then a
 // whole-word match ("Dan" matches "Dan" and "Dan R", not "Daniel").
 func (e *Engine) aiContactFor(ctx context.Context, title string) (aiContact, bool) {
+	e.ai.mu.Lock()
+	if e.ai.contactsLoaded {
+		all := e.ai.cachedContacts
+		e.ai.mu.Unlock()
+		return matchAIContact(title, all)
+	}
+	gen := e.ai.contactsGen
+	e.ai.mu.Unlock()
 	rows, err := e.store.DB.QueryContext(ctx, `SELECT name_key, display, home_tz, home_place, current_tz, current_place, notes FROM ai_contacts`)
 	if err != nil {
 		return aiContact{}, false
@@ -203,6 +232,14 @@ func (e *Engine) aiContactFor(ctx context.Context, title string) (aiContact, boo
 		if rows.Scan(&c.Key, &c.Display, &c.HomeTZ, &c.HomePlace, &c.CurrentTZ, &c.CurrentPlace, &c.Notes) == nil {
 			all = append(all, c)
 		}
+	}
+	if rows.Err() == nil {
+		e.ai.mu.Lock()
+		if e.ai.contactsGen == gen {
+			e.ai.cachedContacts = all
+			e.ai.contactsLoaded = true
+		}
+		e.ai.mu.Unlock()
 	}
 	return matchAIContact(title, all)
 }
@@ -272,15 +309,21 @@ func matchAIContact(title string, all []aiContact) (aiContact, bool) {
 	return aiContact{}, false
 }
 
+var tzCache sync.Map // string -> *time.Location
+
 // localStamp renders a moment in a named zone, e.g. "Thu 2026-12-10 09:15 CST". Empty zone → "".
 func localStamp(at time.Time, tz string) string {
 	if tz == "" {
 		return ""
 	}
+	if cached, ok := tzCache.Load(tz); ok {
+		return at.In(cached.(*time.Location)).Format("Mon 2006-01-02 15:04 MST")
+	}
 	loc, err := time.LoadLocation(tz)
 	if err != nil {
 		return ""
 	}
+	tzCache.Store(tz, loc)
 	return at.In(loc).Format("Mon 2006-01-02 15:04 MST")
 }
 

@@ -263,3 +263,142 @@ func TestBriefDropsStackTraces(t *testing.T) {
 		t.Fatalf("Brief = %q", got)
 	}
 }
+
+func TestChatsChangedNowFlushesImmediately(t *testing.T) {
+	st, err := store.New(filepath.Join(t.TempDir(), "now.db"), bytes.Repeat([]byte{5}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+
+	e := New(st, ipc.NewPeer(bytes.NewReader(nil), pw), nil, t.TempDir())
+	defer e.StopAll()
+
+	gotCh := make(chan []int64, 2)
+	uiPeer := ipc.NewPeer(pr, io.Discard)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = uiPeer.Run(nil, func(event string, data json.RawMessage) {
+			if event != "chats_changed" {
+				return
+			}
+			var p struct {
+				ChatIDs []int64 `json:"chat_ids"`
+			}
+			if json.Unmarshal(data, &p) == nil {
+				gotCh <- p.ChatIDs
+			}
+		})
+	}()
+
+	e.ChatsChanged(7)
+	start := time.Now()
+	e.ChatsChangedNow(3)
+	select {
+	case ids := <-gotCh:
+		if elapsed := time.Since(start); elapsed > 40*time.Millisecond {
+			t.Fatalf("ChatsChangedNow took %v, expected immediate flush (<40ms)", elapsed)
+		}
+		if len(ids) != 2 || ids[0] != 3 || ids[1] != 7 {
+			t.Fatalf("got %v, want [3 7]", ids)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for immediate chats_changed")
+	}
+	_ = pw.Close()
+	<-done
+}
+
+func TestInsertOutgoingAndMarkSentAtomic(t *testing.T) {
+	st, err := store.New(filepath.Join(t.TempDir(), "atomic.db"), bytes.Repeat([]byte{6}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	acct, err := st.UpsertAccount(ctx, "signal", "aci-1", "Signal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chat, err := st.UpsertChat(ctx, acct, store.ChatInfo{RemoteID: "peer-1", Kind: "dm", Title: "Peer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	draft := "unsent draft"
+	_ = st.SetChatFlags(ctx, chat, store.ChatFlags{Draft: &draft})
+
+	out := store.OutboxItem{AccountID: acct, NotBefore: 12345, Payload: "{}"}
+	rlEv := store.RateLimitEvent{AccountID: acct, Bucket: "signal/msg/acct", TS: 1000}
+	id, err := st.InsertOutgoingMessage(ctx, store.Message{
+		ChatID: chat, IsFromMe: true, TS: 1000, Kind: "text", Body: "hello", Status: "sending",
+	}, 0, true, &out, rlEv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rlCount int
+	if err := st.DB.QueryRow(`SELECT count(*) FROM ratelimit_events WHERE account_id = ? AND bucket = ? AND ts = ?`,
+		acct, rlEv.Bucket, rlEv.TS).Scan(&rlCount); err != nil {
+		t.Fatal(err)
+	}
+	if rlCount != 1 {
+		t.Fatalf("ratelimit_events count = %d, want 1 persisted atomically", rlCount)
+	}
+	var gotDraft string
+	if err := st.DB.QueryRow(`SELECT draft FROM chats WHERE id = ?`, chat).Scan(&gotDraft); err != nil {
+		t.Fatal(err)
+	}
+	if gotDraft != "" {
+		t.Fatalf("draft = %q, want cleared", gotDraft)
+	}
+	items, err := st.Outbox(ctx)
+	if err != nil || len(items) != 1 || items[0].MessageID != id {
+		t.Fatalf("outbox = %+v, err=%v, want 1 item for id %d", items, err, id)
+	}
+	if err := st.MarkSentAndDeleteOutbox(ctx, id, "remote-1"); err != nil {
+		t.Fatal(err)
+	}
+	m, err := st.Message(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Status != "sent" || m.RemoteID != "remote-1" {
+		t.Fatalf("msg status=%q remote=%q, want sent/remote-1", m.Status, m.RemoteID)
+	}
+	items, err = st.Outbox(ctx)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("outbox after send = %+v, err=%v, want empty", items, err)
+	}
+}
+
+func BenchmarkSendPath(b *testing.B) {
+	st, err := store.New(filepath.Join(b.TempDir(), "bench.db"), bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer st.Close()
+	fc := &fakeConn{}
+	e := New(st, ipc.NewPeer(bytes.NewReader(nil), io.Discard), map[string]Factory{
+		"signal": func(store.Account, connector.Sink) (connector.Connector, error) { return fc, nil },
+	}, b.TempDir())
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	acct, _ := st.UpsertAccount(ctx, "signal", "aci-bench", "Signal")
+	chat, _ := st.UpsertChat(ctx, acct, store.ChatInfo{RemoteID: "peer-bench", Kind: "dm"})
+	_, _ = st.DB.Exec(`UPDATE chats SET has_contacted = 1 WHERE id = ?`, chat)
+	if err := e.Start(ctx); err != nil {
+		b.Fatal(err)
+	}
+	defer e.StopAll()
+
+	payload := json.RawMessage(`{"chat_id":` + itoa(chat) + `,"text":"ping"}`)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := e.Handle("chat.send", payload); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

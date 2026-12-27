@@ -446,11 +446,17 @@ struct StatusLine: View {
         HStack(spacing: 3) {
             switch message.status {
             case "queued":
-                TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                    let left = max(0, Double(message.queuedUntil) / 1000 - ctx.date.timeIntervalSince1970)
+                if !message.error.isEmpty {
                     Image(systemName: "clock").font(.app(9))
-                        .help(!message.error.isEmpty ? message.error + " — it goes out by itself as soon as it can." :
-                              left > 0 ? "Sending in \(Int(left.rounded(.up)))s to stay within safe limits. Right-click → Send Now." : "Sending…")
+                        .help(message.error + " — it goes out by itself as soon as it can.")
+                } else if Double(message.queuedUntil) / 1000 > Date().timeIntervalSince1970 {
+                    TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                        let left = max(0, Double(message.queuedUntil) / 1000 - ctx.date.timeIntervalSince1970)
+                        Image(systemName: "clock").font(.app(9))
+                            .help(left > 0 ? "Sending in \(Int(left.rounded(.up)))s to stay within safe limits. Right-click → Send Now." : "Sending…")
+                    }
+                } else {
+                    Image(systemName: "clock").font(.app(9)).help("Sending…")
                 }
             case "sending":
                 Image(systemName: "clock").font(.app(9)).opacity(0.5)

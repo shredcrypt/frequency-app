@@ -24,6 +24,14 @@ type Request struct {
 	Actions   []Action // e.g. {Message, NewContact}
 }
 
+// PendingEvent is a rate-limit timestamp recorded in memory that must be persisted to SQLite
+// (either by Reserve or atomically inside the caller's outgoing-message transaction).
+type PendingEvent struct {
+	AccountID int64
+	Bucket    string
+	TS        int64
+}
+
 type Limiter struct {
 	mu      sync.Mutex
 	db      *sql.DB // may be nil in tests
@@ -156,8 +164,17 @@ func (l *Limiter) applicable(req Request) []applied {
 }
 
 // Reserve picks the earliest time ≥ now at which every applicable window has room,
-// records the action at that time, and returns it. A zero wait means "send now".
+// records the action at that time, persists it to SQLite, and returns it.
 func (l *Limiter) Reserve(ctx context.Context, req Request) time.Time {
+	at, pending := l.ReserveDeferred(req)
+	l.persistPending(ctx, pending)
+	return at
+}
+
+// ReserveDeferred records the action in memory and returns the timestamps to persist,
+// so callers can commit them atomically inside their own SQLite transaction. If the caller's
+// transaction rolls back, the in-memory timestamps remain until pruned (safe over-conservative).
+func (l *Limiter) ReserveDeferred(req Request) (time.Time, []PendingEvent) {
 	l.mu.Lock()
 	now := l.now().UnixMilli()
 	t := now
@@ -166,8 +183,10 @@ func (l *Limiter) Reserve(ctx context.Context, req Request) time.Time {
 	}
 	rules := l.applicable(req)
 	t = earliest(t, rules, l.events)
+	pending := make([]PendingEvent, 0, len(rules))
 	for _, a := range rules {
 		l.events[a.key] = insertSorted(l.events[a.key], t)
+		pending = append(pending, PendingEvent{AccountID: req.AccountID, Bucket: a.key, TS: t})
 	}
 	l.ops++
 	if l.ops%64 == 0 {
@@ -176,8 +195,7 @@ func (l *Limiter) Reserve(ctx context.Context, req Request) time.Time {
 		l.pruneKeysLocked(now, rules)
 	}
 	l.mu.Unlock()
-	l.persist(ctx, req.AccountID, rules, t)
-	return time.UnixMilli(t)
+	return time.UnixMilli(t), pending
 }
 
 // Usage reports how many actions are counted in each rule's current window, for the Settings screen.
@@ -256,23 +274,24 @@ func (l *Limiter) pruneLocked(now int64) {
 	}
 }
 
-func (l *Limiter) persist(ctx context.Context, accountID int64, rules []applied, t int64) {
-	if l.db == nil || len(rules) == 0 {
+func (l *Limiter) persistPending(ctx context.Context, pending []PendingEvent) {
+	if l.db == nil || len(pending) == 0 {
 		return
 	}
-	if len(rules) == 1 {
-		_, _ = l.db.ExecContext(ctx, `INSERT INTO ratelimit_events (account_id, bucket, ts) VALUES (?, ?, ?)`, accountID, rules[0].key, t)
+	if len(pending) == 1 {
+		ev := pending[0]
+		_, _ = l.db.ExecContext(ctx, `INSERT INTO ratelimit_events (account_id, bucket, ts) VALUES (?, ?, ?)`, ev.AccountID, ev.Bucket, ev.TS)
 		return
 	}
 	tx, err := l.db.BeginTx(ctx, nil)
 	if err != nil {
-		for _, a := range rules {
-			_, _ = l.db.ExecContext(ctx, `INSERT INTO ratelimit_events (account_id, bucket, ts) VALUES (?, ?, ?)`, accountID, a.key, t)
+		for _, ev := range pending {
+			_, _ = l.db.ExecContext(ctx, `INSERT INTO ratelimit_events (account_id, bucket, ts) VALUES (?, ?, ?)`, ev.AccountID, ev.Bucket, ev.TS)
 		}
 		return
 	}
-	for _, a := range rules {
-		_, _ = tx.ExecContext(ctx, `INSERT INTO ratelimit_events (account_id, bucket, ts) VALUES (?, ?, ?)`, accountID, a.key, t)
+	for _, ev := range pending {
+		_, _ = tx.ExecContext(ctx, `INSERT INTO ratelimit_events (account_id, bucket, ts) VALUES (?, ?, ?)`, ev.AccountID, ev.Bucket, ev.TS)
 	}
 	_ = tx.Commit()
 }

@@ -105,18 +105,19 @@ func (h *Hub) Link(ctx context.Context, onQR func(code string)) (string, string,
 
 func Factory(hub *Hub) func(store.Account, connector.Sink) (connector.Connector, error) {
 	return func(a store.Account, s connector.Sink) (connector.Connector, error) {
-		return &Connector{acct: a, sink: s, hub: hub, groups: map[string]bool{}}, nil
+		return &Connector{acct: a, sink: s, hub: hub, groups: map[string]bool{}, contactNames: map[uuid.UUID]string{}}, nil
 	}
 }
 
 type Connector struct {
-	acct   store.Account
-	sink   connector.Sink
-	hub    *Hub
-	cli    *signalmeow.Client
-	stop   context.CancelFunc
-	mu     sync.Mutex
-	groups map[string]bool
+	acct         store.Account
+	sink         connector.Sink
+	hub          *Hub
+	cli          *signalmeow.Client
+	stop         context.CancelFunc
+	mu           sync.Mutex
+	groups       map[string]bool
+	contactNames map[uuid.UUID]string
 	// Files on their way out, by message. Kept after a failure so the next try carries on.
 	uploads map[uploadID][]*signalmeow.PendingAttachment
 }
@@ -310,16 +311,32 @@ func (s *Connector) name(ctx context.Context, aci uuid.UUID) string {
 	if s.isFromMe(aci) {
 		return noteToSelf
 	}
+	s.mu.Lock()
+	if cached, ok := s.contactNames[aci]; ok {
+		s.mu.Unlock()
+		return cached
+	}
+	s.mu.Unlock()
 	r, err := s.cli.ContactByACI(ctx, aci)
 	if err != nil || r == nil {
 		return ""
 	}
+	resolved := r.E164
 	for _, n := range []string{r.Nickname, r.ContactName, r.Profile.Name} {
 		if n != "" {
-			return n
+			resolved = n
+			break
 		}
 	}
-	return r.E164
+	if resolved != "" {
+		s.mu.Lock()
+		if s.contactNames == nil {
+			s.contactNames = map[uuid.UUID]string{}
+		}
+		s.contactNames[aci] = resolved
+		s.mu.Unlock()
+	}
+	return resolved
 }
 
 func (s *Connector) ensureGroupName(chatID int64, gid string) {
@@ -465,47 +482,158 @@ func (s *Connector) receipt(ctx context.Context, e *events.Receipt) {
 	default:
 		return
 	}
+	tss := e.Content.GetTimestamp()
+	if len(tss) == 0 {
+		return
+	}
 	me := s.cli.Store.ACI
-	for _, ts := range e.Content.GetTimestamp() {
-		res, err := s.sink.Store().DB.ExecContext(ctx, `
-			UPDATE messages SET status = ? WHERE remote_id = ? AND is_from_me = 1 AND status != 'read'
-			AND chat_id IN (SELECT id FROM chats WHERE account_id = ?)`, status, msgID(me, ts), s.acct.ID)
-		if err == nil {
-			if n, _ := res.RowsAffected(); n > 0 {
-				s.sink.ChatsChanged()
+	db := s.sink.Store().DB
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, `
+		UPDATE messages SET status = ? WHERE remote_id = ? AND is_from_me = 1 AND status != 'read'
+		AND chat_id IN (SELECT id FROM chats WHERE account_id = ?) RETURNING chat_id`)
+	if err != nil {
+		return
+	}
+	defer stmt.Close()
+	seen := map[int64]struct{}{}
+	var changed []int64
+	for _, ts := range tss {
+		rows, err := stmt.QueryContext(ctx, status, msgID(me, ts), s.acct.ID)
+		if err != nil {
+			continue
+		}
+		for rows.Next() {
+			var cid int64
+			if rows.Scan(&cid) == nil {
+				if _, ok := seen[cid]; !ok {
+					seen[cid] = struct{}{}
+					changed = append(changed, cid)
+				}
 			}
 		}
+		_ = rows.Err()
+		rows.Close()
+	}
+	if err := tx.Commit(); err == nil && len(changed) > 0 {
+		s.sink.ChatsChanged(changed...)
 	}
 }
 
 // readSelf: you read messages on your phone → clear unread here.
 func (s *Connector) readSelf(ctx context.Context, e *events.ReadSelf) {
-	st := s.sink.Store()
+	if len(e.Messages) == 0 {
+		return
+	}
+	db := s.sink.Store().DB
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+	findStmt, err := tx.PrepareContext(ctx, `
+		SELECT m.chat_id FROM messages m JOIN chats c ON c.id = m.chat_id
+		WHERE c.account_id = ? AND m.remote_id = ?`)
+	if err != nil {
+		return
+	}
+	defer findStmt.Close()
+	markStmt, err := tx.PrepareContext(ctx, `UPDATE chats SET unread = 0, marked_unread = 0 WHERE id = ? AND (unread != 0 OR marked_unread != 0)`)
+	if err != nil {
+		return
+	}
+	defer markStmt.Close()
+	seen := map[int64]struct{}{}
+	var changed []int64
 	for _, r := range e.Messages {
 		var chatID int64
-		err := st.DB.QueryRowContext(ctx, `
-			SELECT m.chat_id FROM messages m JOIN chats c ON c.id = m.chat_id
-			WHERE c.account_id = ? AND m.remote_id = ?`, s.acct.ID, msgID(uuid.MustParse(orNil(r.GetSenderAci())), r.GetTimestamp())).Scan(&chatID)
-		if err == nil {
-			_ = st.MarkChatRead(ctx, chatID)
-			s.sink.ChatsChanged(chatID)
+		if err := findStmt.QueryRowContext(ctx, s.acct.ID, msgID(uuid.MustParse(orNil(r.GetSenderAci())), r.GetTimestamp())).Scan(&chatID); err == nil {
+			if _, ok := seen[chatID]; !ok {
+				seen[chatID] = struct{}{}
+				if res, err := markStmt.ExecContext(ctx, chatID); err == nil {
+					if n, _ := res.RowsAffected(); n > 0 {
+						changed = append(changed, chatID)
+					}
+				}
+			}
 		}
+	}
+	if err := tx.Commit(); err == nil && len(changed) > 0 {
+		s.sink.ChatsChanged(changed...)
 	}
 }
 
 func (s *Connector) contacts(ctx context.Context, e *events.ContactList) {
-	st := s.sink.Store()
+	if len(e.Contacts) == 0 {
+		return
+	}
+	type contactUpdate struct {
+		aci  uuid.UUID
+		name string
+	}
+	updates := make([]contactUpdate, 0, len(e.Contacts))
+	var cleared []uuid.UUID
 	for _, r := range e.Contacts {
-		name := r.ContactName
+		if r.ACI == uuid.Nil || s.isFromMe(r.ACI) {
+			continue
+		}
+		name := r.Nickname
+		if name == "" {
+			name = r.ContactName
+		}
 		if name == "" {
 			name = r.Profile.Name
 		}
-		if name == "" || r.ACI == uuid.Nil || s.isFromMe(r.ACI) {
+		if name == "" {
+			cleared = append(cleared, r.ACI)
 			continue
 		}
-		_, _ = st.DB.ExecContext(ctx, `UPDATE chats SET title = ? WHERE account_id = ? AND remote_id = ? AND title != ?`, name, s.acct.ID, r.ACI.String(), name)
+		updates = append(updates, contactUpdate{aci: r.ACI, name: name})
 	}
-	s.sink.ChatsChanged()
+	if len(updates) == 0 {
+		if len(cleared) > 0 {
+			s.mu.Lock()
+			for _, aci := range cleared {
+				delete(s.contactNames, aci)
+			}
+			s.mu.Unlock()
+		}
+		return
+	}
+	st := s.sink.Store()
+	tx, err := st.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+	var updated int64
+	for _, u := range updates {
+		if res, err := tx.ExecContext(ctx, `UPDATE chats SET title = ? WHERE account_id = ? AND remote_id = ? AND title != ?`, u.name, s.acct.ID, u.aci.String(), u.name); err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				updated += n
+			}
+		}
+	}
+	if err := tx.Commit(); err == nil {
+		s.mu.Lock()
+		if s.contactNames == nil {
+			s.contactNames = map[uuid.UUID]string{}
+		}
+		for _, aci := range cleared {
+			delete(s.contactNames, aci)
+		}
+		for _, u := range updates {
+			s.contactNames[u.aci] = u.name
+		}
+		s.mu.Unlock()
+		if updated > 0 {
+			s.sink.ChatsChanged()
+		}
+	}
 }
 
 // ---- sending ----
