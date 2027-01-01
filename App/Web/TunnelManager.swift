@@ -611,7 +611,8 @@ final class TunnelManager {
         if let confType = UTType(filenameExtension: "conf") {
             panel.allowedContentTypes = [confType]
         }
-        panel.directoryURL = URL(fileURLWithPath: TunnelPolicy.defaultImportDirectory())
+        panel.directoryURL = AppHome.isTestApp(AppHome.bundleID)
+            ? AppHome.downloadsURL : URL(fileURLWithPath: TunnelPolicy.defaultImportDirectory())
         let finish: (NSApplication.ModalResponse) -> Void = { resp in
             guard resp == .OK, !panel.urls.isEmpty else { return }
             let urls = panel.urls

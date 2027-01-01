@@ -92,7 +92,7 @@ final class ImageStudioStore {
     var currentSourceImage: NSImage?
 
     /// Destination folder for generated & cleaned images. Always ~/Downloads (overridable in tests).
-    @ObservationIgnored var downloadsFolder = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+    @ObservationIgnored var downloadsFolder = AppHome.downloadsURL
 
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var runTask: Task<Void, Never>?

@@ -306,8 +306,10 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
 
     private func loadFinished() {
         guard let rows = UserDefaults.standard.array(forKey: Self.finishedKey) as? [[String: String]] else { return }
+        // Only looking at a file in the real Downloads makes macOS ask for permission, so the test app skips those.
+        let only = AppHome.isTestApp(AppHome.bundleID) ? AppHome.downloadsURL.path + "/" : ""
         for row in rows {
-            guard let name = row["name"], let path = row["path"],
+            guard let name = row["name"], let path = row["path"], only.isEmpty || path.hasPrefix(only),
                   FileManager.default.fileExists(atPath: path) else { continue }
             items.append(BrowserDownloadItem(id: UUID(), name: name, state: .done,
                                              destination: URL(fileURLWithPath: path)))
@@ -315,8 +317,7 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
     }
 
     static func downloadDirectory() throws -> URL {
-        let dir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true)
+        let dir = AppHome.downloadsURL
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }

@@ -66,6 +66,19 @@ enum AppHome {
         return base.appendingPathComponent(supportFolder(bundleID: bundleID), isDirectory: true)
     }
 
+    /// Your Downloads folder, or the test app's own folder inside its library. Anything that saves a file goes through
+    /// here: the test app may never touch the real Downloads, which makes macOS ask for permission on screen.
+    static func downloadsURL(bundleID: String) -> URL {
+        if isTestApp(bundleID) {
+            let own = supportURL(bundleID: bundleID).appendingPathComponent("Downloads", isDirectory: true)
+            try? FileManager.default.createDirectory(at: own, withIntermediateDirectories: true)
+            return own
+        }
+        return FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+    }
+
+    static var downloadsURL: URL { downloadsURL(bundleID: bundleID) }
+
     /// `~/Library/Logs/Frequency` or `…/FrequencyTest` on the Mac. The iPhone app keeps the same
     /// folder name inside its own Library.
     static func logsURL(bundleID: String) -> URL {

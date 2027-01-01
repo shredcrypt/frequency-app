@@ -336,7 +336,7 @@ struct YouTubeDownloadSheet: View {
         if let p = UserDefaults.standard.string(forKey: "yt.downloadFolder"), !p.isEmpty {
             return URL(fileURLWithPath: p, isDirectory: true)
         }
-        return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true)
+        return AppHome.downloadsURL
     }
 
     var body: some View {

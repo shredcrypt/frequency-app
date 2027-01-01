@@ -34,9 +34,7 @@ final class FanslyDownloads {
 
     var active: Bool { jobs.contains { $0.state == .waiting || $0.state == .running } }
     var root: URL {
-        let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads", isDirectory: true)
-        return downloads.appendingPathComponent("Fansly", isDirectory: true)
+        AppHome.downloadsURL.appendingPathComponent("Fansly", isDirectory: true)
     }
 
     // MARK: from the page

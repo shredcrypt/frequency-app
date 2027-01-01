@@ -11,6 +11,13 @@ if pgrep -f "FrequencyTest.app/Contents/MacOS/FrequencyTest" >/dev/null 2>&1; th
 fi
 rm -rf /Applications/FrequencyTest.app
 ditto build/DerivedDataTestApp/Build/Products/Release/FrequencyTest.app /Applications/FrequencyTest.app
+# A fixed signature: signed "for this Mac only", every rebuild is a stranger to macOS, which then forgets each Allow and asks again.
+ID=$(security find-identity -v -p codesigning | awk '/"Apple Development/ { print $2; exit }')
+if [[ -n $ID ]]; then
+  codesign --force --sign $ID --preserve-metadata=entitlements /Applications/FrequencyTest.app
+else
+  print -r -- "No Apple Development certificate: macOS will ask for permissions again after each rebuild."
+fi
 codesign --verify --deep --strict /Applications/FrequencyTest.app && echo "installed /Applications/FrequencyTest.app"
 # Only one Frequency Test should exist: remove the build-folder copy so Spotlight can't show a second one.
 BUILT=$ROOT/build/DerivedDataTestApp/Build/Products/Release/FrequencyTest.app

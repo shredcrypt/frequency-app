@@ -52,7 +52,7 @@ final class ShrinkModel {
 
     private var task: Task<Void, Never>?
     /// Where small copies go. Always the same place. Changed only by the test app's own check.
-    @ObservationIgnored var folder = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+    @ObservationIgnored var folder = AppHome.downloadsURL
 
     /// The test app's check shows the view in a window of its own.
     @ObservationIgnored var windowIsOpen: @MainActor () -> Bool = { ShrinkWindow.shared.isOpen }

@@ -32,6 +32,15 @@ final class AppHomeTests: XCTestCase {
         }
     }
 
+    /// Touching the real Downloads makes macOS ask for permission on screen after every test build.
+    func testTheTestAppNeverSavesIntoTheRealDownloads() {
+        let real = AppHome.downloadsURL(bundleID: "local.frequency.app")
+        let test = AppHome.downloadsURL(bundleID: AppHome.testBundleID)
+        XCTAssertEqual(real, FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0])
+        XCTAssertEqual(test.deletingLastPathComponent().lastPathComponent, "FrequencyTest")
+        XCTAssertFalse(test.path.hasPrefix(real.path))
+    }
+
     func testEveryAppOwnedFolderIsSeparateForTheTestApp() {
         let real = "local.frequency.app"
         let test = AppHome.testBundleID
