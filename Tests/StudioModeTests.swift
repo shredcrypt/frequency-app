@@ -81,6 +81,7 @@ final class StudioModeTests: XCTestCase {
         XCTAssertFalse(StudioSplitLogic.isChatPreferred(filterKey: "web:tab1"))
         XCTAssertFalse(StudioSplitLogic.isChatPreferred(filterKey: "youtube"))
         XCTAssertFalse(StudioSplitLogic.isChatPreferred(filterKey: "stream"))
+        XCTAssertFalse(StudioSplitLogic.isChatPreferred(filterKey: "imagestudio"))
 
         let orderedFromBrowser = StudioSplitLogic.orderedSides(first: "web:tab1", second: "net:whatsapp")
         XCTAssertEqual(orderedFromBrowser.left, "net:whatsapp")

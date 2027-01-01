@@ -44,6 +44,41 @@ enum FeatureSuiteCheck {
         func store(_ id: String) -> UUID? {
             (browser.view(for: id) ?? YouTubeBrowser.existing(id)?.view)?.configuration.websiteDataStore.identifier
         }
+        // The old Image Studio bookmark opens the Image Studio tab, from every way of opening it, and adds no page.
+        let oldStudio = Favorite(title: "S", url: "file:///Users/nobody/Frequency/tools/openrouter-image-studio/index.html")
+        let model = AppModel.shared
+        let studio = ImageStudioStore.shared
+        ImageStudioWindow.hiddenForCheck = true
+        let studioTab = browser.newTab()
+        let tabCount = browser.tabs.count
+        for (how, act) in [("here", { browser.open(oldStudio, in: studioTab) }),
+                           ("new_tab", { browser.openInNewTab(oldStudio, tabProfile: BrowserProfile.main) }),
+                           ("typed", { browser.go(studioTab, oldStudio.url) }),
+                           ("button", { ImageStudioWindow.show() })] as [(String, () -> Void)] {
+            model.filter = .webPage(studioTab)
+            act()
+            check("image_studio_tab_\(how)", model.filter == .imageStudio && !ImageStudioWindow.shared.isOpen
+                  && model.allTabs.filter { $0.filter == .imageStudio }.count == 1 && browser.tabs.count == tabCount
+                  && browser.tabs.first { $0.id == studioTab }?.address == "", "")
+            model.closeCurrentTab()
+            check("image_studio_closed_\(how)", model.filter != .imageStudio
+                  && !model.allTabs.contains { $0.filter == .imageStudio }, "")
+        }
+        // Pop out and back: one place at a time, and what you were working on stays.
+        ImageStudioWindow.show()
+        studio.history = [ImageStudioHistoryItem.forCheck]
+        check("image_studio_popout", ImageStudioWindow.poppedOut(.imageStudio) && ImageStudioWindow.shared.isOpen
+              && !model.imageStudioTabOpen && model.filter != .imageStudio && studio.history.count == 1, "")
+        ImageStudioWindow.show()
+        check("image_studio_button_keeps_window", ImageStudioWindow.shared.isOpen && !model.imageStudioTabOpen, "")
+        ImageStudioWindow.backToTab()
+        try? await Task.sleep(for: .milliseconds(300))
+        check("image_studio_back_to_tab", !ImageStudioWindow.shared.isOpen && model.filter == .imageStudio
+              && studio.history.count == 1, "")
+        model.closeImageStudioTab()
+        check("image_studio_close_frees", studio.history.isEmpty && !model.imageStudioTabOpen, "")
+        ImageStudioWindow.hiddenForCheck = false
+        browser.close(studioTab)
         let page = "http://127.0.0.1:9/bookmark-profile"
         marks.remove(url: page)
         for profile in BookmarkProfiles.all {

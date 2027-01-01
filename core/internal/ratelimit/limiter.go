@@ -33,13 +33,14 @@ type PendingEvent struct {
 }
 
 type Limiter struct {
-	mu      sync.Mutex
-	db      *sql.DB // may be nil in tests
-	configs map[string]NetworkConfig
-	events  map[string][]int64 // bucket key -> sorted unix ms
-	paused  map[int64]int64    // account -> paused until (adaptive backoff)
-	ops     uint64
-	now     func() time.Time
+	mu         sync.Mutex
+	db         *sql.DB // may be nil in tests
+	configs    map[string]NetworkConfig
+	events     map[string][]int64 // bucket key -> sorted unix ms
+	paused     map[int64]int64    // account -> paused until (adaptive backoff)
+	peakEvents int
+	ops        uint64
+	now        func() time.Time
 }
 
 func New(db *sql.DB) *Limiter {
@@ -80,6 +81,9 @@ func (l *Limiter) Load(ctx context.Context) error {
 			return err
 		}
 		l.events[b] = append(l.events[b], ts)
+	}
+	if len(l.events) > l.peakEvents {
+		l.peakEvents = len(l.events)
 	}
 	return rows.Err()
 }
@@ -188,6 +192,9 @@ func (l *Limiter) ReserveDeferred(req Request) (time.Time, []PendingEvent) {
 		l.events[a.key] = insertSorted(l.events[a.key], t)
 		pending = append(pending, PendingEvent{AccountID: req.AccountID, Bucket: a.key, TS: t})
 	}
+	if len(l.events) > l.peakEvents {
+		l.peakEvents = len(l.events)
+	}
 	l.ops++
 	if l.ops%64 == 0 {
 		l.pruneLocked(now)
@@ -270,6 +277,36 @@ func (l *Limiter) pruneLocked(now int64) {
 			delete(l.events, k)
 		} else if i > 0 {
 			l.events[k] = append(ev[:0:0], ev[i:]...)
+		}
+	}
+	l.compactLocked()
+}
+
+// Compact prunes expired buckets and recreates the map when it has shrunk far below peak so Go releases old bucket arrays.
+func (l *Limiter) Compact() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.pruneLocked(l.now().UnixMilli())
+}
+
+func (l *Limiter) compactLocked() {
+	n := len(l.events)
+	rebuildMap := (n == 0 && l.peakEvents >= 32) || (l.peakEvents >= 128 && n <= l.peakEvents/4)
+	if rebuildMap {
+		fresh := make(map[string][]int64, n)
+		for k, v := range l.events {
+			if cap(v) >= 64 && len(v) <= cap(v)/4 {
+				v = slices.Clone(v)
+			}
+			fresh[k] = v
+		}
+		l.events = fresh
+		l.peakEvents = n
+		return
+	}
+	for k, v := range l.events {
+		if cap(v) >= 64 && len(v) <= cap(v)/4 {
+			l.events[k] = slices.Clone(v)
 		}
 	}
 }

@@ -33,6 +33,7 @@ final class PageFocus {
         case .webPage(let id): return "web:" + id
         case .youtube: return "youtube"
         case .stream: return "stream"
+        case .imageStudio: return "imagestudio"
         default: return ""
         }
     }

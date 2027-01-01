@@ -5,21 +5,39 @@ import Security
 /// to the core over its stdin pipe — never via arguments or environment. All saved secrets share
 /// one Keychain item, so a rebuilt app asks for the Mac password once, not once per secret.
 enum KeychainKey {
+    private final class KeyCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var key: Data?
+
+        func getOrLoad(_ load: () throws -> Data) throws -> Data {
+            lock.lock()
+            defer { lock.unlock() }
+            if let key { return key }
+            let loaded = try load()
+            key = loaded
+            return loaded
+        }
+    }
+
+    private static let cache = KeyCache()
+
     static func databaseKey() throws -> Data {
-        FrequencyKeychain.migrate("db", from: "Frequency database key", account: "v1") { $0.base64EncodedString() }
-        if let saved = FrequencyKeychain.value("db"), let key = Data(base64Encoded: saved), key.count == 32 {
-            AppLog.write("keychain: database key read from the single saved item")
+        try cache.getOrLoad {
+            FrequencyKeychain.migrate("db", from: "Frequency database key", account: "v1") { $0.base64EncodedString() }
+            if let saved = FrequencyKeychain.value("db"), let key = Data(base64Encoded: saved), key.count == 32 {
+                AppLog.write("keychain: database key read from the single saved item")
+                return key
+            }
+            if !AppHome.keepsKeysInKeychain(bundleID: AppHome.bundleID) { setAsideOldTestLibrary() }
+            var bytes = [UInt8](repeating: 0, count: 32)
+            guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+                throw NSError(domain: "Frequency", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not generate a key"])
+            }
+            let key = Data(bytes)
+            FrequencyKeychain.set("db", key.base64EncodedString())
+            AppLog.write("keychain: made a new database key in the single saved item")
             return key
         }
-        if !AppHome.keepsKeysInKeychain(bundleID: AppHome.bundleID) { setAsideOldTestLibrary() }
-        var bytes = [UInt8](repeating: 0, count: 32)
-        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
-            throw NSError(domain: "Frequency", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not generate a key"])
-        }
-        let key = Data(bytes)
-        FrequencyKeychain.set("db", key.base64EncodedString())
-        AppLog.write("keychain: made a new database key in the single saved item")
-        return key
     }
 }
 

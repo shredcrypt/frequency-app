@@ -29,6 +29,8 @@ final class AgentPage: NSObject {
     private var home: NSView?
     var web: WKWebView?
     private weak var run: AgentRun?
+    /// Set while this page loads on the low-power cores.
+    private(set) var quiet: QuietLoad?
     /// Set while the Background task window is showing this page.
     private(set) weak var viewer: NSView?
 
@@ -37,7 +39,8 @@ final class AgentPage: NSObject {
     private(set) var adopted = false
 
     /// likeATab: built with everything a browser tab's page has, so it can become one as it is.
-    func load(_ url: URL, for run: AgentRun, store: WKWebsiteDataStore, timeout: TimeInterval, likeATab: Bool = false, isolatedTunnel: Bool = false) async throws {
+    /// gently: on the low-power cores until the page has drawn itself (QuietLoad).
+    func load(_ url: URL, for run: AgentRun, store: WKWebsiteDataStore, timeout: TimeInterval, likeATab: Bool = false, isolatedTunnel: Bool = false, gently: Bool = false) async throws {
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = store
         cfg.mediaTypesRequiringUserActionForPlayback = .all
@@ -101,12 +104,27 @@ final class AgentPage: NSObject {
         run.task.setPage(self)
         web.navigationDelegate = run
         web.uiDelegate = run
+        let gentle = gently && viewer == nil ? QuietLoad(web) : nil
+        quiet = gentle
+        if gentle == nil { QuietLoad.noteFastLoad() }
+        // The gentle seconds are on top: a page never has less time to load than it had before.
+        let timeout = timeout + (gentle == nil ? 0 : QuietLoad.most)
+        defer { endQuiet("the load was over") }
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             // Stored before the load, so a fast page cannot finish first.
             run.beginLoad(cont, timeout: timeout)
             if let html = Self.checkHTML, AppHome.isTestApp(AppHome.bundleID) { web.loadHTMLString(html, baseURL: Self.checkURL ?? url) }
             else { web.load(isolated ? TunnelManager.makeIsolatedRequest(url: url) : URLRequest(url: url)) }
         }
+        await gentle?.settle { self.web === web && !self.adopted }
+    }
+
+    /// Someone sees a small picture of this page (the toolbar's preview, the task card): full speed from now on.
+    func someoneIsLooking() { endQuiet("you are looking at it") }
+
+    private func endQuiet(_ why: String) {
+        quiet?.end(why)
+        quiet = nil
     }
 
     /// Checks only (the test app): this page is shown instead of the real site, so no check touches Instagram.
@@ -502,6 +520,7 @@ final class AgentPage: NSObject {
     /// view to the browser next. Returns nil if there is no page to hand over.
     func handToTab() -> FrequencyWebView? {
         guard let view = web as? FrequencyWebView, !adopted else { return nil }
+        endQuiet("it became a tab")
         if let viewer = viewer as? AgentViewerView { detach(from: viewer) }
         adopted = true
         pointer?.removeFromSuperview()   // it is your tab now, with your own mouse
@@ -533,6 +552,7 @@ final class AgentPage: NSObject {
 
     func close() {
         if adopted { return letGo() }
+        endQuiet("the page was closed")
         web?.stopLoading()
         web?.setAllMediaPlaybackSuspended(true)
         web?.configuration.userContentController.removeAllUserScripts()
@@ -558,6 +578,7 @@ final class AgentPage: NSObject {
     func attach(to viewer: AgentViewerView) {
         // A page that became a tab stays in its tab: showing it here would pull it out of there.
         guard let web, !adopted else { return }
+        endQuiet("you are watching it")
         self.viewer = viewer
         web.removeFromSuperview()
         web.autoresizingMask = []

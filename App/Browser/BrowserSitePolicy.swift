@@ -29,6 +29,35 @@ enum BrowserSitePolicy {
     /// Picture may start. Sound waits for a click. Used for X and Twitter.
     static let autoplayQuiet = 2
 
+    // MARK: a page on this Mac that doesn't answer
+
+    static let signInEnded = "This sign-in couldn't finish: the app that asked for it has stopped waiting.\n\n"
+        + "Go back to that app and start the sign-in again. If you didn't start one, you can close this tab."
+
+    static func isThisMac(_ host: String) -> Bool {
+        ["localhost", "127.0.0.1", "0.0.0.0", "::1"].contains(host.lowercased())
+    }
+
+    /// The last step of "sign in with your browser": the site sends the page back to an app that
+    /// listens on this Mac for a short time.
+    static func isSignInReturn(_ url: URL) -> Bool {
+        guard isThisMac(url.host ?? ""),
+              let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
+        let names = Set((parts.queryItems ?? []).map { $0.name.lowercased() })
+        guard names.contains("code") || names.contains("error") else { return false }
+        let path = parts.path.lowercased()
+        return names.contains("state") || path.contains("callback") || path.contains("oauth")
+    }
+
+    /// Why nothing answered at an address on this Mac. `failed` is the address that failed, never the
+    /// tab's own: a sign-in page can still be showing Google's address. Only the name and port are
+    /// shown, because the rest can hold a one-time sign-in code.
+    static func nothingRunning(at failed: URL) -> String {
+        if isSignInReturn(failed) { return signInEnded }
+        let place = (failed.host ?? "this Mac") + (failed.port.map { ":\($0)" } ?? "")
+        return "Nothing is running at \(place). Start your local site, then press Reload."
+    }
+
     static func isYouTube(_ address: String) -> Bool {
         guard let host = host(of: address) else { return false }
         let exact: Set<String> = ["youtube.com", "youtu.be", "youtube-nocookie.com"]
@@ -436,6 +465,15 @@ enum BrowserSitePolicy {
         }
         guard isLocalPageFile(path), FileManager.default.fileExists(atPath: path) else { return nil }
         return URL(fileURLWithPath: path).absoluteString
+    }
+
+    /// The old Image Studio web page. It is now part of Frequency and the file is gone,
+    /// so saved links to it open that instead of a "not found" page.
+    static func isOldImageStudioPage(_ address: String) -> Bool {
+        guard let url = URL(string: address.trimmingCharacters(in: .whitespacesAndNewlines)) else { return false }
+        guard url.isFileURL || (url.scheme == nil && url.path.hasPrefix("/")) else { return false }
+        return url.path.hasSuffix("/Frequency/tools/openrouter-image-studio/index.html")
+            && !FileManager.default.fileExists(atPath: url.path)
     }
 
     /// A redirect is followed. A file is saved. A page WebKit can show is shown.

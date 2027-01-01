@@ -315,6 +315,15 @@ final class BrowserSitePolicyTests: XCTestCase {
         XCTAssertNil(BrowserSitePolicy.localPageAddress(other.path))
     }
 
+    func testOldImageStudioLinkIsRecognised() {
+        let old = "/Users/nobody/Frequency/tools/openrouter-image-studio/index.html"
+        XCTAssertTrue(BrowserSitePolicy.isOldImageStudioPage("file://" + old))
+        XCTAssertTrue(BrowserSitePolicy.isOldImageStudioPage(old))
+        XCTAssertFalse(BrowserSitePolicy.isOldImageStudioPage("https://example.com" + old))
+        XCTAssertFalse(BrowserSitePolicy.isOldImageStudioPage("file:///Users/nobody/other/index.html"))
+        XCTAssertFalse(BrowserSitePolicy.isOldImageStudioPage("cats"))
+    }
+
     func testPageSchemes() {
         for scheme in ["http", "https", "HTTP", "about", "file", "data", "blob"] {
             XCTAssertTrue(BrowserSitePolicy.isPageScheme(scheme), scheme)
@@ -466,6 +475,29 @@ final class BrowserSitePolicyTests: XCTestCase {
     func testOnlyClaudePagesMayPickAProfile() {
         for ok in ["claude.ai", "www.claude.ai", "abc.claudeusercontent.com"] { XCTAssertTrue(BrowserSitePolicy.mayPickProfile(host: ok), ok) }
         for bad in [nil, "", "x.com", "notclaude.ai", "claude.ai.evil.com", "reddit.com"] { XCTAssertFalse(BrowserSitePolicy.mayPickProfile(host: bad), bad ?? "nil") }
+    }
+
+    // MARK: a page on this Mac that doesn't answer
+
+    func testEndedSignInSaysSoAndNeverShowsTheCode() throws {
+        for address in ["http://127.0.0.1:49233/oauth2callback?state=abc&code=SECRET",
+                        "http://localhost:63424/callback?code=SECRET&state=abc",
+                        "http://localhost:3000/callback?code=SECRET",
+                        "http://[::1]:8085/?error=access_denied&state=abc"] {
+            let url = try XCTUnwrap(URL(string: address))
+            XCTAssertTrue(BrowserSitePolicy.isSignInReturn(url), address)
+            XCTAssertEqual(BrowserSitePolicy.nothingRunning(at: url), BrowserSitePolicy.signInEnded)
+        }
+        XCTAssertFalse(BrowserSitePolicy.signInEnded.contains("Reload"))
+    }
+
+    func testLocalSiteNamesOnlyItsOwnPlace() throws {
+        let url = try XCTUnwrap(URL(string: "http://localhost:5173/products?code=SALE10"))
+        XCTAssertFalse(BrowserSitePolicy.isSignInReturn(url))
+        XCTAssertEqual(BrowserSitePolicy.nothingRunning(at: url),
+                       "Nothing is running at localhost:5173. Start your local site, then press Reload.")
+        let google = try XCTUnwrap(URL(string: "https://accounts.google.com/callback?code=a&state=b"))
+        XCTAssertFalse(BrowserSitePolicy.isSignInReturn(google))
     }
 
     // MARK: the YouTube queue

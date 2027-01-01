@@ -55,10 +55,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// here once, and keep the menu items below for their labels and visible shortcuts.
     private var shortcutKeyMonitor: Any?
 
+    /// Test app only, for its own checks: they put their windows far off the screen, but macOS moves a window with a
+    /// title bar back onto the display when it is shown. macOS asks
+    /// this just before it shows such a window, so the main window, which opens on the display, turns see-through here.
+    private static func keepWindowsOutOfSight() {
+        guard let method = class_getInstanceMethod(NSWindow.self, #selector(NSWindow.constrainFrameRect(_:to:))) else { return }
+        let asAsked: @convention(block) (NSWindow, NSRect, NSScreen?) -> NSRect = { window, frame, _ in
+            window.alphaValue = 0
+            return frame
+        }
+        method_setImplementation(method, imp_implementationWithBlock(asAsked))
+    }
+
     func applicationWillFinishLaunching(_ notification: Notification) {
         LaunchClock.mark("code started")
+        // Cap Foundation's default URLCache so background HTTP responses never bloat RAM over long sessions.
+        URLCache.shared = URLCache(memoryCapacity: 4 * 1024 * 1024, diskCapacity: 40 * 1024 * 1024)
         TypingQuiet.quietWebPages() // before any page exists: WebKit reads these once
         let args = CommandLine.arguments
+        if AppHome.isTestApp(AppHome.bundleID), args.contains(where: { $0.hasPrefix("--check-") || $0 == "--capture-visuals" }) {
+            Self.keepWindowsOutOfSight()
+        }
         if AppHome.isTestApp(AppHome.bundleID),
            args.contains("--check-studio-mode") || args.contains("--check-snooper") || args.contains("--capture-visuals") || args.contains("--check-all-features")
             || args.contains("--check-autofill-dismiss") || args.contains("--check-save-login") || args.contains("--check-paste") || args.contains("--check-send-files") || args.contains("--check-chat-bottom") || args.contains("--check-chat-open") || args.contains("--check-box-top") || args.contains("--check-ai-drafts") || args.contains("--check-youtube-defaults")
@@ -83,7 +100,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Copies of dragged-in files left by the last run: the message boxes start empty, so nothing uses them.
         // Not in the test app, which shares the temporary folder with the app in use.
         if !AppHome.isTestApp(AppHome.bundleID) {
-            try? FileManager.default.removeItem(at: FileManager.default.temporaryDirectory.appendingPathComponent("FrequencyDrops"))
+            let tmpDir = FileManager.default.temporaryDirectory
+            let drops = tmpDir.appendingPathComponent("FrequencyDrops")
+            let tombstone = tmpDir.appendingPathComponent("FrequencyDrops-old-\(UUID().uuidString)")
+            _ = try? FileManager.default.moveItem(at: drops, to: tombstone)
+            Task.detached(priority: .utility) {
+                let fm = FileManager.default
+                if let entries = try? fm.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil) {
+                    for url in entries where url.lastPathComponent.hasPrefix("FrequencyDrops-old-") {
+                        try? fm.removeItem(at: url)
+                    }
+                }
+            }
         }
         // The switches in Settings show these as ON for a fresh install. Registering defaults makes
         // the first run match what the code actually does (an old saved OFF stays respected).
@@ -93,19 +121,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             "browser.blockAds": true
         ])
         AppLog.write("youtube: settings lean=\(YouTubeBrowser.lean) h264=\(YouTubeBrowser.forceH264) tracking=\(YouTubeBrowser.blockTelemetry)")
+        // Before start(), which makes the library.
+        if !AppHome.isTestApp(AppHome.bundleID),
+           let on = AgentRules.settleFirstStart(.standard, alreadyInUse: FileManager.default.fileExists(atPath: CoreClient.databaseURL.path)) {
+            AppLog.write("agent: AI on Websites starts \(on ? "on, as before" : "off, until it is turned on in Settings")")
+        }
         CharacterPalette.startWatching()
         TypingQuiet.install()
         AppModel.shared.start()
         LaunchClock.mark("app set up")
         // The first turn the main thread gets after macOS has drawn the window: nothing can show earlier.
         LaunchClock.markDrawn("window shown")
-        AppUpdate.shared.start()
-        AgentDesk.shared.start()
+        let args = CommandLine.arguments
+        if args.contains(where: { $0.hasPrefix("--check-") }) {
+            AppUpdate.shared.start()
+            AgentDesk.shared.start()
+        } else {
+            DispatchQueue.main.async {
+                AppUpdate.shared.start()
+                AgentDesk.shared.start()
+            }
+        }
         YouTubeMemoryCheck.runIfRequested()
         // Background checks launch with an argument instead of anyone clicking the app:
         // `open -a Frequency --args --open-youtube`, `--youtube-url <address>`,
         // `--web-url <address>`, or `--new-browser-tab`.
-        let args = CommandLine.arguments
         if args.contains("--open-youtube") {
             AppModel.shared.filter = .youtube
         } else if let i = args.firstIndex(of: "--youtube-url"), args.indices.contains(i + 1) {
@@ -365,6 +405,7 @@ struct FrequencyCommands: Commands {
             Button("Schedule Fanvue Posts…") { FanvueSchedulerWindow.show() }
             Button("Shrink Video…") { ShrinkWindow.show() }
             Button("Clean Photo…") { CleanWindow.show() }
+            Button("Image Studio") { ImageStudioWindow.show() }
             Button("Find in This Page") {
                 if SettingsWindow.sideWindowInFront == nil { WebFind.shared.show() }
             }

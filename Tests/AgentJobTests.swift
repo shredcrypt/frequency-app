@@ -1,6 +1,29 @@
 import XCTest
 
 final class AgentJobTests: XCTestCase {
+    /// macOS once listed Frequency under "Using Significant Energy" because background pages loaded flat out.
+    func testPagesLoadGentlyOnBatteryOrNearTheEnergyLabel() {
+        XCTAssertTrue(AgentJob.gentle(battery: true, lowPower: false, score: 0, fastLoads: 2))
+        XCTAssertTrue(AgentJob.gentle(battery: false, lowPower: true, score: nil, fastLoads: 2))
+        XCTAssertTrue(AgentJob.gentle(battery: false, lowPower: false, score: 250, fastLoads: 2))
+        XCTAssertFalse(AgentJob.gentle(battery: false, lowPower: false, score: 249, fastLoads: 2))
+        XCTAssertFalse(AgentJob.gentle(battery: false, lowPower: false, score: nil, fastLoads: 2))
+        XCTAssertTrue(AgentJob.gentle(battery: false, lowPower: false, score: 0, fastLoads: 3))
+    }
+
+    func testOnlyPlainReadsLoadGently() {
+        func may(_ json: String) -> Bool {
+            guard case .success(let job) = AgentJob.parse(Data(json.utf8)) else { XCTFail("not parsed: \(json)"); return false }
+            return AgentJob.mayLoadGently(job)
+        }
+        XCTAssertTrue(may(#"{"id":"a","op":"read","site":"profile2","url":"https://www.youtube.com/"}"#))
+        XCTAssertFalse(may(#"{"id":"a","op":"read","site":"instagram","account":"1","url":"https://www.instagram.com/x/"}"#))
+        for site in ["web", "profile3", "profile4"] {
+            XCTAssertFalse(may(#"{"id":"a","op":"read","site":"\#(site)","url":"https://www.instagram.com/x/"}"#))
+        }
+        XCTAssertFalse(may(#"{"id":"a","op":"handoff","site":"web","url":"https://example.com/"}"#))
+    }
+
     func testPingAndAccountsParse() {
         let ping = AgentJob.parse(Data(#"{"id":"a","op":"ping"}"#.utf8))
         guard case .success(let job) = ping else { return XCTFail("\(ping)") }
@@ -196,6 +219,27 @@ final class AgentJobTests: XCTestCase {
         XCTAssertNil(wall("https://www.reddit.com/r/loginhelp/", text: "posts"))
     }
 
+    /// Any site: only a page that is nothing but a check goes to the person.
+    func testWholePageHumanChecks() {
+        func check(_ url: String, title: String = "", text: String = "", password: Bool = false, captcha: Bool = false) -> Bool {
+            AgentJob.humanCheck(AgentJob.PageSigns(url: url, title: title, text: text, passwordBox: password, captchaBox: captcha))
+        }
+        let kickstarter = "www.kickstarter.com\nPerforming security verification\nThis website uses a security service to protect against malicious bots. This page is displayed while the website verifies you are not a bot."
+        XCTAssertTrue(check("https://www.kickstarter.com/discover", title: "Just a moment...", text: kickstarter))
+        XCTAssertTrue(check("https://www.kickstarter.com/discover", title: "www.kickstarter.com", text: kickstarter))
+        XCTAssertTrue(check("https://x.com/account/access"))
+        XCTAssertTrue(check("https://x.com/home", text: "Let's confirm you are a human"))
+        XCTAssertTrue(check("https://www.google.com/sorry/index?continue=x"))
+        XCTAssertTrue(check("https://example.com/", text: "One more step", captcha: true))
+        // Pages the asker can read, or that no click gets past.
+        XCTAssertFalse(check("https://example.com/", title: "Example", text: "Hello"))
+        XCTAssertFalse(check("https://example.com/login", text: "Log in", password: true, captcha: true))
+        XCTAssertFalse(check("https://example.com/contact", text: String(repeating: "Write to us. ", count: 30), captcha: true))
+        XCTAssertFalse(check("https://example.com/post", text: String(repeating: "How to verify you are human. ", count: 60)))
+        XCTAssertFalse(check("https://example.com/", title: "Attention Required! | Cloudflare", text: "Sorry, you have been blocked"))
+        XCTAssertFalse(check("https://notx.com/account/access"))
+    }
+
     /// The handoff message is shown in full, so it may hold real step-by-step text (1000 characters).
     func testHandoffMessageLimit() {
         func ask(_ n: Int) -> Result<AgentJob.Request, AgentJob.ParseError> {
@@ -337,5 +381,137 @@ final class AgentJobTests: XCTestCase {
         XCTAssertEqual(job(["clicks": ["type:#a|b", "a"]]).map(AgentJob.patience), 177)
         XCTAssertTrue(AgentJob.runsAlone("instagram"))
         XCTAssertFalse(AgentJob.runsAlone("web"))
+    }
+
+    func testMailOpParsesAndValidates() {
+        let bare = AgentJob.parse(Data(#"{"id":"m1","op":"mail"}"#.utf8))
+        guard case .success(let defaults) = bare else { return XCTFail("\(bare)") }
+        XCTAssertEqual(defaults.op, "mail")
+        XCTAssertEqual(defaults.account, "")
+        XCTAssertEqual(defaults.query, "")
+        XCTAssertEqual(defaults.sinceMS, 0)
+        XCTAssertEqual(defaults.untilMS, 0)
+        XCTAssertEqual(defaults.limit, 40)
+        XCTAssertEqual(defaults.messageID, 0)
+        XCTAssertTrue(defaults.includeBody)
+
+        let full = AgentJob.parse(Data(#"{"id":"m2","op":"mail","account":"sam@example.com","query":"blue invoice","sinceMS":1700000000000,"untilMS":1700086400000,"limit":15,"messageID":42,"includeBody":false}"#.utf8))
+        guard case .success(let job) = full else { return XCTFail("\(full)") }
+        XCTAssertEqual(job.account, "sam@example.com")
+        XCTAssertEqual(job.query, "blue invoice")
+        XCTAssertEqual(job.sinceMS, 1700000000000)
+        XCTAssertEqual(job.untilMS, 1700086400000)
+        XCTAssertEqual(job.limit, 15)
+        XCTAssertEqual(job.messageID, 42)
+        XCTAssertFalse(job.includeBody)
+
+        let low = AgentJob.parse(Data(#"{"id":"m3","op":"mail","limit":0}"#.utf8))
+        guard case .success(let lowJob) = low else { return XCTFail("\(low)") }
+        XCTAssertEqual(lowJob.limit, 1)
+
+        let high = AgentJob.parse(Data(#"{"id":"m4","op":"mail","limit":500}"#.utf8))
+        guard case .success(let highJob) = high else { return XCTFail("\(high)") }
+        XCTAssertEqual(highJob.limit, 100)
+
+        let longQ = String(repeating: "a", count: 201)
+        let badQ = AgentJob.parse(Data(#"{"id":"m5","op":"mail","query":"\#(longQ)"}"#.utf8))
+        guard case .failure(.tooLong) = badQ else { return XCTFail("\(badQ)") }
+
+        let badAcct = AgentJob.parse(Data(#"{"id":"m6","op":"mail","account":"\#(longQ)"}"#.utf8))
+        guard case .failure(.tooLong) = badAcct else { return XCTFail("\(badAcct)") }
+
+        // Strict validation: booleans, floats, strings, negative/zero messageID, out-of-range pid, inverted range, non-bool includeBody must fail.
+        let invalidPayloads = [
+            #"{"id":"m7","op":"mail","sinceMS":true}"#,
+            #"{"id":"m8","op":"mail","limit":true}"#,
+            #"{"id":"m9","op":"mail","messageID":-1}"#,
+            #"{"id":"m10","op":"mail","messageID":0}"#,
+            #"{"id":"m11","op":"mail","messageID":"abc"}"#,
+            #"{"id":"m12","op":"mail","pid":9999999999}"#,
+            #"{"id":"m13","op":"mail","pid":-1}"#,
+            #"{"id":"m14","op":"mail","limit":12.9}"#,
+            #"{"id":"m15","op":"mail","sinceMS":2000,"untilMS":1000}"#,
+            #"{"id":"m16","op":"mail","includeBody":"false"}"#,
+            #"{"id":"m17","op":"mail","includeBody":0}"#,
+        ]
+        for raw in invalidPayloads {
+            let res = AgentJob.parse(Data(raw.utf8))
+            guard case .failure(.badMail) = res else {
+                return XCTFail("Expected .badMail for \(raw), got \(res)")
+            }
+        }
+    }
+
+    func testAIOnWebsitesStartsOffInANewCopy() throws {
+        let name = "first-start-\(UUID().uuidString)"
+        let d = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { d.removePersistentDomain(forName: name) }
+        guard case .success(let mail) = AgentJob.parse(Data(#"{"id":"m","op":"mail"}"#.utf8)) else { return XCTFail() }
+        XCTAssertEqual(AgentRules.settleFirstStart(d, alreadyInUse: false), false)
+        XCTAssertNotNil(AgentRules(d).refusal(mail))
+        // The next start finds a library, but keeps the choice.
+        XCTAssertNil(AgentRules.settleFirstStart(d, alreadyInUse: true))
+        XCTAssertFalse(AgentRules(d).on)
+        d.removeObject(forKey: AgentRules.Key.on)
+        XCTAssertEqual(AgentRules.settleFirstStart(d, alreadyInUse: true), true)
+        XCTAssertNil(AgentRules(d).refusal(mail))
+    }
+
+    func testStripHTMLForAgent() {
+        // Large >120 KB style block must not cause body loss.
+        let bigStyle = "<style>" + String(repeating: "body { color: red; }\n", count: 7000) + "</style><p>Hello &amp;lt;world&amp;gt;!</p><br><div>Line 2</div>"
+        let stripped = AgentMailText.stripHTML(bigStyle)
+        XCTAssertTrue(stripped.contains("Hello &lt;world&gt;!"), "got: \(stripped)")
+        XCTAssertTrue(stripped.contains("Line 2"), "got: \(stripped)")
+
+        // Unclosed comment or script tag must not eat the remaining email body.
+        let unclosed = "Before <!-- comment without end and <script> real text"
+        let strippedUnclosed = AgentMailText.stripHTML(unclosed)
+        XCTAssertTrue(strippedUnclosed.contains("Before"), "got: \(strippedUnclosed)")
+        XCTAssertTrue(strippedUnclosed.contains("real text"), "got: \(strippedUnclosed)")
+
+        // Quoted attribute containing '>' must not leak attribute text, and headings/entities must format cleanly.
+        let quotedAttr = #"<h1>Title&hellip;</h1><a title="a > b">Click &copy; &bull; now</a>"#
+        let strippedQuoted = AgentMailText.stripHTML(quotedAttr)
+        XCTAssertEqual(strippedQuoted, "Title…\nClick © • now")
+
+        // Plain-text comparisons with '<' and '>' must not be stripped as HTML tags.
+        XCTAssertEqual(AgentMailText.stripHTML("price < 100 and tax > 10"), "price < 100 and tax > 10")
+
+        // Adversarial repeated unclosed comments/scripts/tags must finish in linear O(n) time.
+        let adversarial = String(repeating: "<!--", count: 25_000) + String(repeating: "<script>", count: 25_000) + "ok"
+        XCTAssertEqual(AgentMailText.stripHTML(adversarial), "ok")
+        let unclosedTags = String(repeating: "<x", count: 250_000)
+        XCTAssertEqual(AgentMailText.stripHTML(unclosedTags).count, 6001)
+    }
+
+    func testImageStudioReadBoundedFile() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("bounded-read-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        XCTAssertEqual(BoundedFileRead.read(dir, maxBytes: 100), .unreadable)
+
+        let empty = dir.appendingPathComponent("empty.bin")
+        try Data().write(to: empty)
+        XCTAssertEqual(BoundedFileRead.read(empty, maxBytes: 100), .unreadable)
+
+        let small = dir.appendingPathComponent("small.bin")
+        let payload = Data("hello".utf8)
+        try payload.write(to: small)
+        XCTAssertEqual(BoundedFileRead.read(small, maxBytes: 5), .ok(payload))
+        XCTAssertEqual(BoundedFileRead.read(small, maxBytes: 4), .tooLarge)
+        XCTAssertEqual(BoundedFileRead.read(small, maxBytes: 0), .unreadable)
+        XCTAssertEqual(BoundedFileRead.read(small, maxBytes: Int.max), .unreadable)
+    }
+
+    func testOneShotBoxEarlyFinishWithNil() async {
+        let box = OneShotBox<String?>()
+        box.finish(nil)
+        box.finish("ignored")
+        let result: String? = await withCheckedContinuation { cont in
+            box.install(cont)
+        }
+        XCTAssertNil(result)
     }
 }

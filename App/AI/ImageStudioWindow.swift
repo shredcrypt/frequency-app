@@ -2,25 +2,69 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Native Image Studio window (OpenRouter / Seedream 4.5 Edit).
-/// Exists only while open so it uses zero memory when closed.
+/// Image Studio (OpenRouter / Seedream 4.5 Edit). Opens as a tab; can be popped out into its own window.
+/// There is one set of pictures, so it is in one place at a time. Moving it keeps the pictures and a
+/// running job. Closing it frees everything.
 @MainActor
 final class ImageStudioWindow: NSObject, NSWindowDelegate {
     static let shared = ImageStudioWindow()
     private var window: NSWindow?
     var isOpen: Bool { window != nil }
+    /// Checks in the test app only: the window is made but never put on the screen.
+    static var hiddenForCheck = false
 
+    /// Opens the tab, or brings the window forward when it is popped out.
     static func show() {
-        shared.open()
+        if shared.isOpen { shared.bringForward(); return }
+        openTab()
     }
 
-    private func open() {
-        if let window {
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
-            return
+    /// "Open in its own window" for any tab. True when the tab was Image Studio and this handled it.
+    static func poppedOut(_ filter: InboxFilter) -> Bool {
+        guard filter == .imageStudio else { return false }
+        popOut()
+        return true
+    }
+
+    static func popOut() {
+        shared.openWindow()
+        AppModel.shared.closeImageStudioTab() // after the window exists, so nothing is thrown away
+    }
+
+    static func backToTab() {
+        openTab()
+        shared.window?.close()
+    }
+
+    /// Lets the pictures go once neither the tab nor the window is open.
+    static func cleanUpIfClosed() {
+        guard !shared.isOpen, !AppModel.shared.imageStudioTabOpen else { return }
+        ImageStudioStore.shared.windowClosed()
+        MemoryTrim.soon()
+    }
+
+    private static func openTab() {
+        let model = AppModel.shared
+        if !model.imageStudioTabOpen {
+            if !shared.isOpen { ImageStudioStore.shared.windowOpened() }
+            model.imageStudioTabOpen = true
+            AppLog.write("image-studio: tab opened")
         }
-        ImageStudioStore.shared.windowOpened()
+        // Already on the other side of Split View: it is on screen, and a page is never shown twice.
+        if StudioMode.shared.splitFilter != .imageStudio { model.filter = .imageStudio }
+        if !hiddenForCheck, !MainWindow.isMain(NSApp.keyWindow) { MainWindow.show() }
+    }
+
+    private func bringForward() {
+        if Self.hiddenForCheck { return }
+        if window?.isMiniaturized == true { window?.deminiaturize(nil) }
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func openWindow() {
+        if isOpen { bringForward(); return }
+        if !AppModel.shared.imageStudioTabOpen { ImageStudioStore.shared.windowOpened() }
         let w = NSWindow(contentViewController: NSHostingController(rootView: ImageStudioView()))
         w.title = "Image Studio"
         w.styleMask = [.titled, .closable, .miniaturizable, .resizable]
@@ -30,34 +74,54 @@ final class ImageStudioWindow: NSObject, NSWindowDelegate {
         w.delegate = self
         w.center()
         window = w
-        w.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        bringForward()
         AppLog.write("image-studio: window opened")
     }
 
     func windowWillClose(_ notification: Notification) {
+        let closing = window
+        window = nil
+        // AppKit is still using the window right now: drop the views on the next turn.
         DispatchQueue.main.async {
-            self.window?.contentViewController = nil
-            self.window = nil
-            ImageStudioStore.shared.windowClosed()
-            MemoryTrim.soon()
+            closing?.contentViewController = nil
+            Self.cleanUpIfClosed()
         }
     }
 }
 
 struct ImageStudioView: View {
+    /// In a tab it has to fit whatever room the tab has, also half of a Split View.
+    var inTab = false
     @State private var store = ImageStudioStore.shared
     @State private var dropping = false
     @State private var urlText = ""
 
     var body: some View {
-        HSplitView {
-            controlsPane
-                .frame(minWidth: 320, idealWidth: 360, maxWidth: 420)
-            outputPane
-                .frame(minWidth: 460, maxWidth: .infinity, maxHeight: .infinity)
+        Group {
+            if inTab {
+                GeometryReader { room in
+                    if room.size.width >= 700 {
+                        HSplitView {
+                            controlsPane.frame(minWidth: 300, idealWidth: 360, maxWidth: 420, maxHeight: .infinity)
+                            outputPane.frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
+                        }
+                    } else {
+                        VSplitView {
+                            controlsPane.frame(maxWidth: .infinity, minHeight: 220, maxHeight: .infinity)
+                            outputPane.frame(maxWidth: .infinity, minHeight: 200, maxHeight: .infinity)
+                        }
+                    }
+                }
+            } else {
+                HSplitView {
+                    controlsPane
+                        .frame(minWidth: 320, idealWidth: 360, maxWidth: 420)
+                    outputPane
+                        .frame(minWidth: 460, maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .frame(minWidth: 820, minHeight: 560)
+            }
         }
-        .frame(minWidth: 820, minHeight: 560)
         .sheet(isPresented: $store.showKeySheet) {
             ImageStudioKeySheet(store: store)
         }
@@ -318,6 +382,22 @@ struct ImageStudioView: View {
 
     // MARK: - Right output pane
 
+    @ViewBuilder private func pictureActions(_ item: ImageStudioHistoryItem) -> some View {
+        if store.currentSourceImage != nil {
+            Button(store.compareMode ? "Single" : "Compare") { store.compareMode.toggle() }
+        }
+        Button("Use as Source") { store.useCurrentAsSource() }
+        Button("Copy") {
+            if let img = store.currentImage {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.writeObjects([img])
+            }
+        }
+        Button("Show in Finder") {
+            NSWorkspace.shared.activateFileViewerSelecting([store.fileURL(for: item)])
+        }
+    }
+
     private var outputPane: some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
@@ -326,23 +406,10 @@ struct ImageStudioView: View {
                     .lineLimit(1)
                 Spacer()
                 if store.currentImage != nil, let item = store.selectedHistoryItem {
-                    if store.currentSourceImage != nil {
-                        Button(store.compareMode ? "Single" : "Compare") {
-                            store.compareMode.toggle()
-                        }
-                        .controlSize(.small)
-                    }
-                    Button("Use as Source") { store.useCurrentAsSource() }
-                        .controlSize(.small)
-                    Button("Copy") {
-                        if let img = store.currentImage {
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.writeObjects([img])
-                        }
-                    }
-                    .controlSize(.small)
-                    Button("Show in Finder") {
-                        NSWorkspace.shared.activateFileViewerSelecting([store.fileURL(for: item)])
+                    // Narrow tab: the same actions fold into one menu instead of being cut off.
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) { pictureActions(item) }.fixedSize()
+                        Menu("Picture") { pictureActions(item) }.fixedSize()
                     }
                     .controlSize(.small)
                 }
@@ -353,6 +420,16 @@ struct ImageStudioView: View {
                     Label(store.hasKey ? "Key" : "Add Key", systemImage: store.hasKey ? "key.fill" : "key")
                 }
                 .controlSize(.small)
+                .fixedSize()
+                Button {
+                    if inTab { ImageStudioWindow.popOut() } else { ImageStudioWindow.backToTab() }
+                } label: {
+                    Label(inTab ? "Pop Out" : "Back to Tab",
+                          systemImage: inTab ? "macwindow.on.rectangle" : "rectangle.topthird.inset.filled")
+                }
+                .controlSize(.small)
+                .fixedSize()
+                .help(inTab ? "Open Image Studio in its own window" : "Put Image Studio back in the tabs")
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)

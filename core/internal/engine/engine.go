@@ -42,11 +42,17 @@ type Engine struct {
 	Linkers   map[string]Linker
 	Previews     *linkpreview.Fetcher
 	VPN          *vpn.Manager
-	OnMemoryTrim func(context.Context)
-	ai        aiState
-	link      linking
-	lastSend  atomic.Int64 // newest sendTime handed out
-	lastTrim  atomic.Int64 // unix nanos of last memory.trim
+	OnMemoryTrim        func(context.Context)
+	maintenanceInterval time.Duration // defaults to 10m; overridden in tests
+	ai                  aiState
+	link                linking
+	lastSend            atomic.Int64 // newest sendTime handed out
+	lastTrim            atomic.Int64 // unix nanos of last memory.trim
+	maintRunning        atomic.Bool
+	trimCh              chan struct{}
+	maintMu             sync.Mutex
+	maintCancel         context.CancelFunc
+	wg                  sync.WaitGroup
 
 	fanvueLogins, fanvueBackups atomic.Int64 // sign-ins started, so a replaced one can tell what replaced it
 
@@ -69,6 +75,7 @@ func New(st *store.Store, ui *ipc.Peer, factories map[string]Factory, dataDir st
 		limiter:   ratelimit.New(st.DB),
 		ui:        ui,
 		factories: factories,
+		trimCh:    make(chan struct{}, 1),
 		conns:     map[int64]connector.Connector{},
 		changed:   map[int64]struct{}{},
 	}
@@ -94,17 +101,88 @@ func (e *Engine) Start(ctx context.Context) error {
 	if err := e.out.load(ctx); err != nil {
 		return fmt.Errorf("outbox: %w", err)
 	}
-	go e.out.run(ctx)
+	mctx, mcancel := context.WithCancel(ctx)
+	e.maintMu.Lock()
+	e.maintCancel = mcancel
+	e.maintRunning.Store(true)
+	e.wg.Add(1)
+	e.maintMu.Unlock()
+	go e.maintenanceLoop(mctx)
 	accts, err := e.store.Accounts(ctx)
 	if err != nil {
+		e.maintMu.Lock()
+		e.maintCancel = nil
+		e.maintMu.Unlock()
+		mcancel()
+		e.wg.Wait()
 		return err
 	}
+	go e.out.run(ctx)
 	for _, a := range accts {
 		if a.Enabled {
 			e.startAccount(ctx, a)
 		}
 	}
 	return nil
+}
+
+// maintenanceLoop prevents multi-hour SQLCipher WAL bloat, query-plan drift, and Go map retention.
+// It also executes async memory.trim requests so IPC never blocks on SQLite checkpoints.
+func (e *Engine) maintenanceLoop(ctx context.Context) {
+	defer e.wg.Done()
+	defer e.maintRunning.Store(false)
+	interval := e.maintenanceInterval
+	if interval <= 0 {
+		interval = 10 * time.Minute
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if e.store != nil {
+				mctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				before, after := e.store.Maintain(mctx, false, true)
+				cancel()
+				if before > after && before >= 1<<20 {
+					slog.Info("db maintenance checkpoint", "wal_before_kb", before>>10, "wal_after_kb", after>>10)
+				}
+			}
+			e.compactMemory()
+		case <-e.trimCh:
+			e.runTrim(ctx)
+		}
+	}
+}
+
+func (e *Engine) runTrim(ctx context.Context) {
+	if e.store != nil {
+		// Drop idle reader connections first so wal_checkpoint(TRUNCATE) is not blocked by idle readers.
+		sctx, scancel := context.WithTimeout(ctx, 500*time.Millisecond)
+		e.store.ShrinkMemory(sctx)
+		scancel()
+		mctx, mcancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+		_, _ = e.store.Maintain(mctx, true, false)
+		mcancel()
+	}
+	e.compactMemory()
+	if e.OnMemoryTrim != nil {
+		hctx, hcancel := context.WithTimeout(ctx, 1*time.Second)
+		e.OnMemoryTrim(hctx)
+		hcancel()
+	}
+	debug.FreeOSMemory()
+}
+
+func (e *Engine) compactMemory() {
+	if e.limiter != nil {
+		e.limiter.Compact()
+	}
+	if e.out != nil {
+		e.out.compact()
+	}
 }
 
 func (e *Engine) startAccount(ctx context.Context, a store.Account) {
@@ -212,6 +290,14 @@ func (e *Engine) connector(accountID int64) connector.Connector {
 }
 
 func (e *Engine) StopAll() {
+	e.maintMu.Lock()
+	cancel := e.maintCancel
+	e.maintCancel = nil
+	e.maintMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	e.wg.Wait()
 	e.cmu.Lock()
 	if e.flush != nil {
 		e.flush.Stop()
@@ -651,11 +737,14 @@ func (e *Engine) Handle(method string, params json.RawMessage) (any, error) {
 		if !e.lastTrim.CompareAndSwap(prev, nowNS) {
 			return nil, nil
 		}
-		e.store.ShrinkMemory(ctx)
-		if e.OnMemoryTrim != nil {
-			e.OnMemoryTrim(ctx)
+		if e.maintRunning.Load() && e.trimCh != nil {
+			select {
+			case e.trimCh <- struct{}{}:
+			default:
+			}
+			return nil, nil
 		}
-		debug.FreeOSMemory()
+		e.runTrim(ctx)
 		return nil, nil
 	}
 	if res, ok, err := e.handleMail(ctx, method, params); ok {

@@ -52,6 +52,10 @@ final class AgentWindowController: NSObject, NSWindowDelegate {
         }
         // The test app's own check keeps it off the screen.
         if AppHome.isTestApp(AppHome.bundleID), (CommandLine.arguments.contains("--check-popup") || CommandLine.arguments.contains("--check-agent-tasks")) {
+            // macOS moves a window with a title bar back onto the display when it is shown, so off the screen is not
+            // enough: it is see-through too, and lets clicks pass.
+            w.alphaValue = 0
+            w.ignoresMouseEvents = true
             w.setFrameOrigin(NSPoint(x: -40_000, y: -40_000))
         }
         // A hidden app (⌘H) shows no windows at all until it is unhidden; this does not take the keyboard.
@@ -267,8 +271,9 @@ private struct AgentHandoffView: View {
                 AgentLiveHost(page: page, interactive: true)
                     .id("\(handoff.id)-\(pageVersion)")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                AgentNotePictureRow(pictures: handoff.pictures)
                 HStack(spacing: 8) {
-                    TextField("Note back (optional)", text: $handoff.note)
+                    AgentNoteField(text: $handoff.note, pictures: handoff.pictures)
                         .textFieldStyle(.roundedBorder)
                     Button("Done") { handoff.finish(.done) }
                         .buttonStyle(.borderedProminent)
@@ -300,8 +305,9 @@ private struct AgentTabHandoffView: View {
                 MainWindow.show()
             }
             Spacer(minLength: 0)
+            AgentNotePictureRow(pictures: handoff.pictures)
             HStack(spacing: 8) {
-                TextField("Note back (optional)", text: $handoff.note)
+                AgentNoteField(text: $handoff.note, pictures: handoff.pictures)
                     .textFieldStyle(.roundedBorder)
                 Button("Done") { handoff.finish(.done) }
                     .buttonStyle(.borderedProminent)
@@ -354,7 +360,7 @@ private struct AgentStepLog: View {
 
 /// A small card under the pill: a still of the page (refreshed once a second, only while this card is
 /// open) and the full text of what is happening.
-private struct AgentPreviewCard: View {
+struct AgentPreviewCard: View {
     @State private var activity = AgentActivity.shared
     @State private var image: NSImage?
 
@@ -385,6 +391,7 @@ private struct AgentPreviewCard: View {
             if let data = activity.lastSnapshot { image = NSImage(data: data) }
             while !Task.isCancelled {
                 if activity.isRunning, let page = activity.livePage {
+                    page.someoneIsLooking()
                     if let shot = await page.snapshotImage(width: 320) { image = shot }
                 } else if let data = activity.lastSnapshot {
                     image = NSImage(data: data)

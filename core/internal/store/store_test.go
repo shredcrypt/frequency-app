@@ -1273,3 +1273,251 @@ func TestSpeedIndexesStaySmall(t *testing.T) {
 		t.Fatalf("new indexes take %d bytes, expected more than 0 and under 2 MB", cost)
 	}
 }
+
+func TestSqliteDSNAndRedaction(t *testing.T) {
+	dsn, err := sqliteDSN("/tmp/a+b%c?d#e f.db", [2]string{"hexkey", "deadbeef"}, [2]string{"mode", "ro"})
+	if err != nil {
+		t.Fatalf("plain path: %v", err)
+	}
+	if !strings.HasPrefix(dsn, "file:/tmp/a+b%25c%3fd%23e f.db?") {
+		t.Fatalf("unexpected base in dsn: %s", dsn)
+	}
+	if !strings.Contains(dsn, "hexkey=deadbeef") || !strings.Contains(dsn, "mode=ro") {
+		t.Fatalf("missing params in dsn: %s", dsn)
+	}
+
+	merged, err := sqliteDSN("file:/tmp/x.db?cache=shared&mode=rw#frag", [2]string{"mode", "ro"})
+	if err != nil {
+		t.Fatalf("file URI merge: %v", err)
+	}
+	if strings.Contains(merged, "#frag") || !strings.Contains(merged, "cache=shared") || !strings.Contains(merged, "mode=ro") {
+		t.Fatalf("unexpected merged dsn: %s", merged)
+	}
+
+	upperMerged, err := sqliteDSN("FILE:/tmp/x.db?cache=shared&mode=rw&hexkey=stale#frag", [2]string{"hexkey", "deadbeef"}, [2]string{"mode", "ro"})
+	if err != nil {
+		t.Fatalf("uppercase FILE URI merge: %v", err)
+	}
+	if strings.Contains(upperMerged, "#frag") || !strings.HasPrefix(upperMerged, "file:/tmp/x.db?") || !strings.Contains(upperMerged, "hexkey=deadbeef") || strings.Contains(upperMerged, "stale") || !strings.Contains(upperMerged, "mode=ro") {
+		t.Fatalf("unexpected uppercase merged dsn: %s", upperMerged)
+	}
+
+	bare, err := sqliteDSN("file:/tmp/x.db")
+	if err != nil || bare != "file:/tmp/x.db" {
+		t.Fatalf("bare file URI: got %q, err=%v", bare, err)
+	}
+
+	secret := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	_, err = sqliteDSN("file:/tmp/x.db?hexkey="+secret+"&bad=%ZZ", [2]string{"mode", "ro"})
+	if err == nil {
+		t.Fatal("expected error for invalid percent-encoding in URI query")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("sqliteDSN error leaked secret key: %v", err)
+	}
+	for _, uri := range []string{"file:/nonexistent/path/x.db?hexkey=" + secret, "FILE:/nonexistent/path/x.db?hexkey=" + secret} {
+		if _, err := Open(uri, testKey()); err == nil {
+			t.Fatalf("expected Open on nonexistent %s to fail", redactDSNPath(uri))
+		} else if strings.Contains(err.Error(), secret) {
+			t.Fatalf("Open error leaked secret key: %v", err)
+		}
+		if _, err := OpenReadOnly(uri, testKey()); err == nil {
+			t.Fatalf("expected OpenReadOnly on nonexistent %s to fail", redactDSNPath(uri))
+		} else if strings.Contains(err.Error(), secret) {
+			t.Fatalf("OpenReadOnly error leaked secret key: %v", err)
+		}
+	}
+
+	// End-to-end Open + OpenReadOnly round-trip on a filesystem path containing +, %, ?, #, and space,
+	// and with an uppercase FILE: URI normalized to lowercase for SQLite's URI parser.
+	specialPath := filepath.Join(t.TempDir(), "a+b%c?d#e f.db")
+	rw, err := Open(specialPath, testKey())
+	if err != nil {
+		t.Fatalf("Open special path: %v", err)
+	}
+	if _, err := rw.Exec(`CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('ok')`); err != nil {
+		rw.Close()
+		t.Fatalf("write special path: %v", err)
+	}
+	ro, err := OpenReadOnly(specialPath, testKey())
+	if err != nil {
+		rw.Close()
+		t.Fatalf("OpenReadOnly special path: %v", err)
+	}
+	var got string
+	if err := ro.QueryRow(`SELECT v FROM t`).Scan(&got); err != nil || got != "ok" {
+		ro.Close()
+		rw.Close()
+		t.Fatalf("read special path: got %q, err=%v", got, err)
+	}
+	ro.Close()
+	rw.Close()
+
+	upperURI := "FILE:" + filepath.Join(t.TempDir(), "upper.db") + "?cache=shared"
+	urw, err := Open(upperURI, testKey())
+	if err != nil {
+		t.Fatalf("Open uppercase FILE URI: %v", err)
+	}
+	if _, err := urw.Exec(`CREATE TABLE u (v TEXT); INSERT INTO u VALUES ('upper-ok')`); err != nil {
+		urw.Close()
+		t.Fatalf("write uppercase FILE URI: %v", err)
+	}
+	uro, err := OpenReadOnly(upperURI, testKey())
+	if err != nil {
+		urw.Close()
+		t.Fatalf("OpenReadOnly uppercase FILE URI: %v", err)
+	}
+	var ugot string
+	if err := uro.QueryRow(`SELECT v FROM u`).Scan(&ugot); err != nil || ugot != "upper-ok" {
+		uro.Close()
+		urw.Close()
+		t.Fatalf("read uppercase FILE URI: got %q, err=%v", ugot, err)
+	}
+	uro.Close()
+	urw.Close()
+}
+
+func TestStorePragmasAndReadPoolReopen(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "pragmas.db")
+	key := testKey()
+	st, err := New(p, key)
+	if err != nil {
+		t.Fatalf("New initial: %v", err)
+	}
+	var memSec, walLimit, wCache, rCache, queryOnly, wBusy, rBusy int
+	if err := st.DB.QueryRow(`PRAGMA cipher_memory_security`).Scan(&memSec); err != nil {
+		t.Fatalf("cipher_memory_security: %v", err)
+	}
+	if memSec != 0 {
+		t.Fatalf("expected cipher_memory_security=0, got %d", memSec)
+	}
+	if err := st.DB.QueryRow(`PRAGMA journal_size_limit`).Scan(&walLimit); err != nil {
+		t.Fatalf("journal_size_limit: %v", err)
+	}
+	if walLimit != 8388608 {
+		t.Fatalf("expected journal_size_limit=8388608, got %d", walLimit)
+	}
+	if err := st.DB.QueryRow(`PRAGMA cache_size`).Scan(&wCache); err != nil {
+		t.Fatalf("writer cache_size: %v", err)
+	}
+	if wCache != -4096 {
+		t.Fatalf("expected writer cache_size=-4096, got %d", wCache)
+	}
+	if err := st.DB.QueryRow(`PRAGMA busy_timeout`).Scan(&wBusy); err != nil {
+		t.Fatalf("writer busy_timeout: %v", err)
+	}
+	if wBusy != 5000 {
+		t.Fatalf("expected writer busy_timeout=5000, got %d", wBusy)
+	}
+	if st.ReadDB == nil {
+		t.Fatal("expected ReadDB to be non-nil on initial open")
+	}
+	if err := st.ReadDB.QueryRow(`PRAGMA cache_size`).Scan(&rCache); err != nil {
+		t.Fatalf("reader cache_size: %v", err)
+	}
+	if rCache != -4096 {
+		t.Fatalf("expected reader cache_size=-4096, got %d", rCache)
+	}
+	if err := st.ReadDB.QueryRow(`PRAGMA query_only`).Scan(&queryOnly); err != nil {
+		t.Fatalf("reader query_only: %v", err)
+	}
+	if queryOnly != 1 {
+		t.Fatalf("expected reader query_only=1, got %d", queryOnly)
+	}
+	if err := st.ReadDB.QueryRow(`PRAGMA busy_timeout`).Scan(&rBusy); err != nil {
+		t.Fatalf("reader busy_timeout: %v", err)
+	}
+	if rBusy != 10000 {
+		t.Fatalf("expected reader busy_timeout=10000, got %d", rBusy)
+	}
+	st.Close()
+
+	// Reopen without -shm/-wal files (cleanly closed DB) and verify ReadDB is still established.
+	st2, err := New(p, key)
+	if err != nil {
+		t.Fatalf("New reopen: %v", err)
+	}
+	defer st2.Close()
+	if st2.ReadDB == nil {
+		t.Fatal("expected ReadDB to be non-nil on reopen")
+	}
+	var one int
+	if err := st2.ReadDB.QueryRow(`SELECT 1`).Scan(&one); err != nil || one != 1 {
+		t.Fatalf("expected st2.ReadDB query to succeed before ShrinkMemory: %d, err=%v", one, err)
+	}
+	if open := st2.ReadDB.Stats().OpenConnections; open == 0 {
+		t.Fatalf("expected >0 open reader conns before ShrinkMemory, got %d", open)
+	}
+	// ShrinkMemory should drop idle readers and must not spawn a throwaway reader connection.
+	st2.ShrinkMemory(context.Background())
+	if open := st2.ReadDB.Stats().OpenConnections; open != 0 {
+		t.Fatalf("expected 0 open reader conns after ShrinkMemory, got %d", open)
+	}
+	st2.ShrinkMemory(context.Background())
+	if open := st2.ReadDB.Stats().OpenConnections; open != 0 {
+		t.Fatalf("expected ShrinkMemory on idle pool not to open a reader, got %d", open)
+	}
+}
+
+func TestStoreOverlappedReadPoolAndCleanup(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "overlap.db")
+	key := testKey()
+	st1, err := New(p, key)
+	if err != nil {
+		t.Fatalf("New initial: %v", err)
+	}
+	st1Closed := false
+	defer func() {
+		if !st1Closed {
+			st1.Close()
+		}
+	}()
+
+	// Ensure -shm exists on disk (st1 is open in WAL mode) to exercise the overlapped OpenReadOnly branch.
+	if _, err := os.Stat(p + "-shm"); err != nil {
+		t.Fatalf("expected -shm to exist while store is open: %v", err)
+	}
+	st2, err := New(p, key)
+	if err != nil {
+		t.Fatalf("New overlapped with active -shm: %v", err)
+	}
+	if st2.ReadDB == nil {
+		st2.Close()
+		t.Fatal("expected ReadDB to be non-nil on overlapped open")
+	}
+	var queryOnly int
+	if err := st2.ReadDB.QueryRow(`PRAGMA query_only`).Scan(&queryOnly); err != nil || queryOnly != 1 {
+		st2.Close()
+		t.Fatalf("expected overlapped ReadDB query_only=1, got %d (err=%v)", queryOnly, err)
+	}
+	st2.Close()
+
+	// Exercise cleanupRO when Open fails (wrong key) while overlapped OpenReadOnly is in flight.
+	wrongKey := make([]byte, 32)
+	for i := range wrongKey {
+		wrongKey[i] = byte(255 - i)
+	}
+	if bad, err := New(p, wrongKey); err == nil {
+		bad.Close()
+		t.Fatal("expected New with wrong key to fail")
+	}
+
+	// Close st1, create a stale 0-byte -shm file to trigger overlapped OpenReadOnly error + sequential retry.
+	st1.Close()
+	st1Closed = true
+	if err := os.WriteFile(p+"-shm", nil, 0600); err != nil {
+		t.Fatalf("write stale -shm: %v", err)
+	}
+	st3, err := New(p, key)
+	if err != nil {
+		t.Fatalf("New with stale -shm: %v", err)
+	}
+	defer st3.Close()
+	if st3.ReadDB == nil {
+		t.Fatal("expected ReadDB to recover via sequential retry after stale -shm")
+	}
+	var recovered int
+	if err := st3.ReadDB.QueryRow(`SELECT 1`).Scan(&recovered); err != nil || recovered != 1 {
+		t.Fatalf("expected recovered st3.ReadDB to be queryable: %d, err=%v", recovered, err)
+	}
+}

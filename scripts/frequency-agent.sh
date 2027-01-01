@@ -1,6 +1,8 @@
 #!/bin/zsh
 # Ask the running Frequency app for something without bringing it forward.
-# Ops: ping | accounts | read | handoff | outbox-add | outbox | outbox-remove | outbox-settle
+# Ops: ping | accounts | mail | read | handoff | outbox-add | outbox | outbox-remove | outbox-settle
+#   mail    [--account EMAIL] [--query WORDS] [--since-ms EPOCH_MS] [--until-ms EPOCH_MS] [--limit 1..100] [--message-id ID] [--no-body]
+#           (read-only search across synced Gmail/IMAP mail; account matches email/display name; up to 8 query tokens; returns unhydratedCount)
 #   read    --site web|profile3|profile4|profile2|fansly|instagram --url https://… [--step …] [--click …] [--script …] [--shot] [--wait SECONDS]
 #   handoff --site profile3|profile4 --url https://… --message "Log into X here, then press Done" [--wait SECONDS]
 #   read … --file /abs/video.mp4   (the page's file chooser gets this file; photos/videos only)
@@ -71,8 +73,20 @@ many=0
 [[ $(<"$home/ready") == 2 ]] && many=1
 tmp="$home/request-$id.tmp"
 trap 'rm -f "$tmp"' EXIT
-python3 - "$id" "$op" $$ "$@" <<'PY' > "$tmp"
+if ! python3 - "$id" "$op" $$ "$@" <<'PY' > "$tmp"
 import json, sys
+def fail(msg):
+    print(json.dumps({"ok": False, "error": msg}))
+    sys.exit(2)
+def require_val(flag, args, idx):
+    if idx >= len(args):
+        fail(f"Missing value for {flag}")
+    return args[idx]
+def parse_int(flag, val):
+    try:
+        return int(val)
+    except ValueError:
+        fail(f"Invalid integer for {flag}: {val}")
 i = 1
 req = {"id": sys.argv[1], "op": sys.argv[2], "pid": int(sys.argv[3])}
 args = sys.argv[4:]
@@ -81,46 +95,60 @@ clicks = []
 files = []
 while i <= len(args):
     a = args[i - 1]
-    if a == "--site" and i < len(args):
-        req["site"] = args[i]; i += 2; continue
-    if a == "--account" and i < len(args):
-        req["account"] = args[i]; i += 2; continue
-    if a == "--url" and i < len(args):
-        req["url"] = args[i]; i += 2; continue
-    if a == "--step" and i < len(args):
-        steps.append(args[i]); i += 2; continue
-    if a == "--script" and i < len(args):
-        req["script"] = args[i]; i += 2; continue
-    if a == "--file" and i < len(args):
-        files.append(args[i]); i += 2; continue
-    if a == "--click" and i < len(args):
-        clicks.append(args[i]); i += 2; continue
-    if a == "--wait-text" and i < len(args):
-        req["waitText"] = args[i]; i += 2; continue
-    if a == "--hold" and i < len(args):
-        req["hold"] = int(args[i]); i += 2; continue
-    if a == "--step-wait" and i < len(args):
-        req["stepWait"] = int(args[i]); i += 2; continue
+    if a == "--site":
+        req["site"] = require_val(a, args, i); i += 2; continue
+    if a == "--account":
+        req["account"] = require_val(a, args, i); i += 2; continue
+    if a == "--url":
+        req["url"] = require_val(a, args, i); i += 2; continue
+    if a == "--step":
+        steps.append(require_val(a, args, i)); i += 2; continue
+    if a == "--script":
+        req["script"] = require_val(a, args, i); i += 2; continue
+    if a == "--file":
+        files.append(require_val(a, args, i)); i += 2; continue
+    if a == "--click":
+        clicks.append(require_val(a, args, i)); i += 2; continue
+    if a == "--wait-text":
+        req["waitText"] = require_val(a, args, i); i += 2; continue
+    if a == "--hold":
+        req["hold"] = parse_int(a, require_val(a, args, i)); i += 2; continue
+    if a == "--step-wait":
+        req["stepWait"] = parse_int(a, require_val(a, args, i)); i += 2; continue
     if a == "--again":
         req["again"] = True; i += 1; continue
-    if a == "--chat" and i < len(args):
-        req["chat"] = args[i]; i += 2; continue
+    if a == "--chat":
+        req["chat"] = require_val(a, args, i); i += 2; continue
     if a == "--shot":
         req["shot"] = True; i += 1; continue
-    if a == "--seconds" and i < len(args):
-        req["seconds"] = int(args[i]); i += 2; continue
-    if a == "--message" and i < len(args):
-        req["message"] = args[i]; i += 2; continue
-    if a == "--do" and i < len(args):
-        req["action"] = args[i]; i += 2; continue
-    if a == "--to" and i < len(args):
-        req["to"] = args[i]; i += 2; continue
-    if a == "--as" and i < len(args):
-        req["as"] = args[i]; i += 2; continue
-    if a == "--item" and i < len(args):
-        req["item"] = args[i]; i += 2; continue
-    if a == "--wait" and i < len(args):
-        req["wait"] = int(args[i]); i += 2; continue
+    if a == "--seconds":
+        req["seconds"] = parse_int(a, require_val(a, args, i)); i += 2; continue
+    if a == "--message":
+        req["message"] = require_val(a, args, i); i += 2; continue
+    if a == "--do":
+        req["action"] = require_val(a, args, i); i += 2; continue
+    if a == "--to":
+        req["to"] = require_val(a, args, i); i += 2; continue
+    if a == "--as":
+        req["as"] = require_val(a, args, i); i += 2; continue
+    if a == "--item":
+        req["item"] = require_val(a, args, i); i += 2; continue
+    if a == "--wait":
+        req["wait"] = parse_int(a, require_val(a, args, i)); i += 2; continue
+    if a == "--query":
+        req["query"] = require_val(a, args, i); i += 2; continue
+    if a == "--since-ms":
+        req["sinceMS"] = parse_int(a, require_val(a, args, i)); i += 2; continue
+    if a == "--until-ms":
+        req["untilMS"] = parse_int(a, require_val(a, args, i)); i += 2; continue
+    if a == "--limit":
+        req["limit"] = parse_int(a, require_val(a, args, i)); i += 2; continue
+    if a == "--message-id":
+        req["messageID"] = parse_int(a, require_val(a, args, i)); i += 2; continue
+    if a == "--no-body":
+        req["includeBody"] = False; i += 1; continue
+    if a.startswith("--"):
+        fail(f"Unknown flag: {a}")
     i += 1
 if steps:
     req["steps"] = steps
@@ -130,6 +158,10 @@ if files:
     req["files"] = files
 json.dump(req, sys.stdout)
 PY
+then
+  cat "$tmp"
+  exit 1
+fi
 seconds=150
 # An ask that may stop for the person (handoff, or any profile3 or profile4 read) waits as long as the app does.
 seconds=$(python3 -c '
@@ -169,10 +201,11 @@ while (( n < seconds * 2 )); do
     fi
   fi
   sleep 0.5
-  # Waiting in line, or paused by the person: that can take as long as it takes, so it isn't counted.
+  # Waiting in line, paused by the person, or waiting for them (a bot check can come up on any site; the app ends
+  # that wait itself after --wait seconds): it isn't counted.
   now=""
   (( many )) && [[ -f $state ]] && now=$(cat "$state" 2>/dev/null || true)
-  [[ $now == queued || $now == paused ]] || n=$(( n + 1 ))
+  [[ $now == queued || $now == paused || $now == waiting ]] || n=$(( n + 1 ))
   checks=$(( checks + 1 ))
   if (( many && checks % 20 == 0 )) && ! app_open; then
     fail "Frequency was closed before it answered. Check what was already done before asking again."

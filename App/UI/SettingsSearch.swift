@@ -245,8 +245,8 @@ enum SettingsIndex {
     static let studioMomentum = SettingsEntry(section: "Studio Mode", group: "Features", title: "Reply momentum counter",
         help: "Calm daily counter of sent replies on the start page.",
         keywords: "counter stats daily")
-    static let studioTelemetry = SettingsEntry(section: "Studio Mode", group: "Usage data", title: "Local usage telemetry",
-        help: "Stores anonymous feature counts and AI speed locally in usage-telemetry.jsonl. Never records message text, drafts, names, or URLs.",
+    static let studioTelemetry = SettingsEntry(section: "Studio Mode", group: "Usage data", title: "Local usage log",
+        help: "Off unless you turn it on. Nothing is ever sent anywhere. Stores anonymous feature counts and AI speed locally in usage-telemetry.jsonl. Never records message text, drafts, names, or URLs.",
         keywords: "telemetry analytics jsonl stats ai acceptance")
     static let studioSnippets = SettingsEntry(section: "Studio Mode", group: "Quick snippets", title: "Chat quick snippets",
         help: "One-click reply chips shown via the bolt button or typing / in a chat.",

@@ -87,6 +87,7 @@ struct ChatListView: View {
         case .youtube: return "YouTube"
         case .stream: return lang.tr("Stream")
         case .history: return lang.tr("History")
+        case .imageStudio: return "Image Studio"
         case .mailbox(let id, let f):
             let name = lang.tr(MailFolder.name(f))
             return id.flatMap { model.account($0)?.remoteID }.map { "\(name) — \($0)" } ?? name

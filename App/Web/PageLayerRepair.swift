@@ -12,7 +12,7 @@ enum PageLayerRepair {
         guard isMainBrowserWindow(window) else { return }
         guard filter.isFullPane else { return }
         switch filter {
-        case .stream, .history: return
+        case .stream, .history, .imageStudio: return
         default: break
         }
         guard let root = window.contentView else { return }

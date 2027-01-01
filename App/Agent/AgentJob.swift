@@ -52,6 +52,13 @@ enum AgentJob {
         var again = false
         /// Instagram `read` only: open the chat with this username and read it. Nothing is typed or sent.
         var chat: String = ""
+        /// `mail` only: read-only search across Frequency's synced emails.
+        var query: String = ""
+        var sinceMS: Int64 = 0
+        var untilMS: Int64 = 0
+        var limit: Int = 40
+        var messageID: Int64 = 0
+        var includeBody: Bool = true
     }
 
     static let mediaExtensions: Set<String> = ["mp4", "mov", "m4v", "jpg", "jpeg", "png", "webp", "gif"]
@@ -79,9 +86,10 @@ enum AgentJob {
         case needsSendButton
         case badType
         case badSelf
+        case badMail
     }
 
-    static let ops = ["ping", "accounts", "read", "handoff", "outbox-add", "outbox", "outbox-remove", "outbox-settle",
+    static let ops = ["ping", "accounts", "mail", "read", "handoff", "outbox-add", "outbox", "outbox-remove", "outbox-settle",
                       "self-send", "self-check", "self-stop", "self-unsend"]
 
     /// Longest handoff message, in characters. It is shown in full, so a few sentences of exact
@@ -96,6 +104,64 @@ enum AgentJob {
         if !ops.contains(op) { return .failure(.badOp) }
         let site = ((obj["site"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let account = ((obj["account"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if op == "mail" {
+            func strictInt64(_ raw: Any) -> Int64? {
+                guard let n = raw as? NSNumber,
+                      CFGetTypeID(n) != CFBooleanGetTypeID(),
+                      !CFNumberIsFloatType(n) else { return nil }
+                return Int64(exactly: n)
+            }
+            func strictBool(_ raw: Any) -> Bool? {
+                guard let n = raw as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+                return n.boolValue
+            }
+            if let rawAcct = obj["account"], !(rawAcct is NSNull), !(rawAcct is String) { return .failure(.badMail) }
+            if let rawQuery = obj["query"], !(rawQuery is NSNull), !(rawQuery is String) { return .failure(.badMail) }
+            let q = ((obj["query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if q.count > 200 || account.count > 200 { return .failure(.tooLong) }
+
+            var sinceMS: Int64 = 0
+            if let raw = obj["sinceMS"], !(raw is NSNull) {
+                guard let v = strictInt64(raw), v >= 0 else { return .failure(.badMail) }
+                sinceMS = v
+            }
+            var untilMS: Int64 = 0
+            if let raw = obj["untilMS"], !(raw is NSNull) {
+                guard let v = strictInt64(raw), v >= 0 else { return .failure(.badMail) }
+                untilMS = v
+            }
+            if sinceMS > 0, untilMS > 0, sinceMS > untilMS { return .failure(.badMail) }
+
+            var limit = 40
+            if let raw = obj["limit"], !(raw is NSNull) {
+                guard let v = strictInt64(raw) else { return .failure(.badMail) }
+                limit = Int(min(max(v, 1), 100))
+            }
+            var messageID: Int64 = 0
+            if let raw = obj["messageID"], !(raw is NSNull) {
+                guard let v = strictInt64(raw), v > 0 else { return .failure(.badMail) }
+                messageID = v
+            }
+            var includeBody = true
+            if let raw = obj["includeBody"], !(raw is NSNull) {
+                guard let b = strictBool(raw) else { return .failure(.badMail) }
+                includeBody = b
+            }
+            var pid: Int32 = 0
+            if let raw = obj["pid"], !(raw is NSNull) {
+                guard let v = strictInt64(raw), v >= 0, let p = Int32(exactly: v) else { return .failure(.badMail) }
+                pid = p
+            }
+            var r = Request(id: id, op: op, site: "", account: account, url: "", steps: [], script: "", seconds: 60)
+            r.query = q
+            r.sinceMS = sinceMS
+            r.untilMS = untilMS
+            r.limit = limit
+            r.messageID = messageID
+            r.includeBody = includeBody
+            r.pid = pid
+            return .success(r)
+        }
         var url = ((obj["url"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let chat = ((obj["chat"] as? String) ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "@ \n"))
         if !chat.isEmpty {
@@ -225,7 +291,8 @@ enum AgentJob {
     }
 
     /// Sites whose "your turn" step opens as a real tab of that profile in the main window, and whose
-    /// reads stop by themselves at a login page, captcha or code check.
+    /// reads stop by themselves at a login page, captcha or code check. Reads of every other site stop
+    /// only at a whole-page "are you human" check (`humanCheck`).
     static func hasOwnTabs(_ site: String) -> Bool {
         site == "profile3" || site == "profile4"
     }
@@ -257,6 +324,21 @@ enum AgentJob {
     /// Tasks on one sign-in run one after another, so they never fight over the same account.
     /// Plain web reads share a sign-in but not a page, so those may overlap.
     static func runsAlone(_ site: String) -> Bool { site != "web" }
+
+    /// macOS lists an app under "Using Significant Energy" when its score averages this over two minutes.
+    static let energyLabel = 500.0
+
+    /// Whether invisible pages load on the low-power cores (QuietLoad): on battery, in Low Power Mode, or when
+    /// Frequency is already halfway to that list, or three pages loaded at full speed in the last two minutes (about
+    /// eight YouTube pages fill it). Otherwise they load at full speed.
+    static func gentle(battery: Bool, lowPower: Bool, score: Double?, fastLoads: Int) -> Bool {
+        battery || lowPower || (score ?? 0) >= energyLabel / 2 || fastLoads >= 3
+    }
+
+    /// Never when a person waits for the page, when files go up, or on any Instagram page, whatever `site` is.
+    static func mayLoadGently(_ job: Request) -> Bool {
+        job.op == "read" && job.files.isEmpty && job.site != "instagram" && !isInstagram(job.url)
+    }
 
     /// How long the caller waits before giving up, in seconds (the same sum as scripts/frequency-agent.sh).
     /// Work nobody is waiting for any more must not run later: a late click could post twice.
@@ -335,6 +417,25 @@ enum AgentJob {
         return t.hasPrefix("just a moment") || t == "attention required! | cloudflare"
     }
 
+    /// Every other site (web, Profile 2, Fansly, Instagram): true only when the whole page is an "are you human"
+    /// check shown instead of the real one. A normal page that merely has a captcha in a form, or a login box, is
+    /// not one: whoever asked can read that page.
+    static func humanCheck(_ page: PageSigns) -> Bool {
+        let text = page.text.lowercased()
+        // A plain "no" from the site. There is nothing to tick, so asking the person would be pointless.
+        if text.contains("you have been blocked") { return false }
+        if isBotCheck(title: page.title) { return true }
+        let parts = URLComponents(string: page.url)
+        let host = parts?.host?.lowercased() ?? "", path = parts?.path.lowercased() ?? ""
+        if ["x.com", "twitter.com"].contains(where: { host == $0 || host.hasSuffix("." + $0) }), path.hasPrefix("/account/access") { return true }
+        if host.contains("google."), path.hasPrefix("/sorry") { return true }
+        if page.captchaBox, !page.passwordBox, text.count < 200 { return true }
+        guard text.count < 1000, !page.passwordBox else { return false }
+        return ["performing security verification", "verifies you are not a bot", "verify you are human", "verify you're human",
+                "verifying you are human", "confirm you are a human", "confirm you're a human", "confirm you’re a human",
+                "prove your humanity"].contains { text.contains($0) }
+    }
+
     /// What a page shows about itself, used to tell whether only a person can get past it.
     struct PageSigns: Equatable {
         var url: String
@@ -348,7 +449,7 @@ enum AgentJob {
     /// A plain description of the wall ("a login page"), or nil when the agent can carry on.
     static func wall(_ page: PageSigns) -> String? {
         let human = "an \"are you human\" check"
-        if page.captchaBox || isBotCheck(title: page.title) { return human }
+        if page.captchaBox || isBotCheck(title: page.title) || humanCheck(page) { return human }
         if page.codeBox { return "a sign-in code check" }
         let parts = URLComponents(string: page.url)
         let host = parts?.host?.lowercased() ?? ""
@@ -405,6 +506,7 @@ enum AgentJob {
         case .badOutbox: return "The outbox takes an Instagram follow (username only) or a one-line message (username and text)."
         case .badSelf: return "Use --site signal or --site whatsapp --to \"group name\", with --file or --message, or --item ID. It only ever goes to a chat with nobody in it but you."
         case .badType: return "A typing step is type:SELECTOR|TEXT, for example type:input[name=title]|My title."
+        case .badMail: return "That mail search had an invalid filter (check messageID, sinceMS, untilMS, limit, includeBody, or pid)."
         case .needsSendButton: return "On Instagram the AI can only read, with no steps, clicks or scripts: following and sending need the person's click. Use outbox-add, and they press Send."
         }
     }
@@ -446,6 +548,14 @@ struct AgentRules: Equatable {
 }
 
 extension AgentRules {
+    /// Other programs (AI tools) may ask for pages and mail only after the person allows it. A new copy starts with that
+    /// off; one already in use stays as it was. Returns what was decided, or nil when the person has a saved choice.
+    static func settleFirstStart(_ d: UserDefaults, alreadyInUse: Bool) -> Bool? {
+        guard d.object(forKey: Key.on) == nil else { return nil }
+        d.set(alreadyInUse, forKey: Key.on)
+        return alreadyInUse
+    }
+
     init(_ d: UserDefaults) {
         func flag(_ key: String, _ normal: Bool) -> Bool { d.object(forKey: key) == nil ? normal : d.bool(forKey: key) }
         on = flag(Key.on, true); press = flag(Key.press, true); chats = flag(Key.chats, true)

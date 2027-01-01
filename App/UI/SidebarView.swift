@@ -162,6 +162,7 @@ struct SidebarView: View {
                 Button("Open in Split View") { StudioMode.shared.openSplit(filter) }
             }
             Button("Open in Separate Window") {
+                if ImageStudioWindow.poppedOut(filter) { return }
                 model.popoutFilter = filter
                 openWindow(id: "tab-popout")
                 AppLog.write("window: tab opened separately")
@@ -229,7 +230,8 @@ struct SidebarView: View {
     @ViewBuilder private var pagesSection: some View {
         let showYouTube = model.youtubeTabOpen && model.sidebarTabID(for: .youtube) == nil
         let showStream = model.sidebarTabID(for: .stream) == nil
-        if showYouTube || showStream {
+        let showStudio = model.imageStudioTabOpen && model.sidebarTabID(for: .imageStudio) == nil
+        if showYouTube || showStream || showStudio {
             VStack(alignment: .leading, spacing: 2) {
                 SidebarHeader("Pages")
                 if showYouTube {
@@ -239,6 +241,10 @@ struct SidebarView: View {
                 if showStream {
                     SidebarRow(filter: .stream, title: "Stream", symbol: "film.stack", count: nil)
                         .contextMenu { topBarMenu(for: .stream) }
+                }
+                if showStudio {
+                    SidebarRow(filter: .imageStudio, title: "Image Studio", symbol: "sparkles.rectangle.stack", count: nil)
+                        .contextMenu { topBarMenu(for: .imageStudio) }
                 }
             }
         }

@@ -99,7 +99,7 @@ enum UpdateLogic {
     }
 
     /// The GitHub repository updates come from.
-    static let updateSource = "shredcrypt/frequency-mac"
+    static let updateSource = "shredcrypt/frequency-app"
 
     /// From `git remote -v`: the name of the remote that is `source`, or its web address when none is.
     static func updateRemote(_ remotes: String, source: String) -> String {

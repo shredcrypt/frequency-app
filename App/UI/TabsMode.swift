@@ -34,6 +34,7 @@ struct TabDerivedSnapshot {
         let igProfiles: [IGEntry]
         let browserTabs: [BrowserEntry]
         let historyTabOpen: Bool
+        let imageStudioTabOpen: Bool
         let youtubeTabOpen: Bool
         let tabOrderRaw: String
         let sidebarTabIDs: [String]
@@ -59,6 +60,7 @@ extension AppModel {
         let igProfiles = InstagramProfiles.shared.profiles
         let browserTabs = BrowserModel.shared.tabs
         let histOpen = historyTabOpen
+        let studioOpen = imageStudioTabOpen
         let ytOpen = youtubeTabOpen
         let orderRaw = tabOrderRaw
         let sideIDs = sidebarTabIDs
@@ -69,6 +71,7 @@ extension AppModel {
             igProfiles: igProfiles.map { .init(id: $0.id, name: $0.name, site: $0.site) },
             browserTabs: browserTabs.map { .init(id: $0.id, title: $0.title, address: $0.address, leanTube: $0.leanTube) },
             historyTabOpen: histOpen,
+            imageStudioTabOpen: studioOpen,
             youtubeTabOpen: ytOpen,
             tabOrderRaw: orderRaw,
             sidebarTabIDs: sideIDs,
@@ -93,6 +96,9 @@ extension AppModel {
         }
         if histOpen {
             list.append(AppTab(id: "history", filter: .history, title: "History", network: "history"))
+        }
+        if studioOpen {
+            list.append(AppTab(id: "imagestudio", filter: .imageStudio, title: "Image Studio", network: "imagestudio"))
         }
         if ytOpen {
             list.append(AppTab(id: "youtube", filter: .youtube, title: "YouTube", network: "youtube"))
@@ -326,6 +332,7 @@ extension AppModel {
         case .youtube: return "youtube"
         case .stream: return "stream"
         case .history: return "history"
+        case .imageStudio: return "imagestudio"
         default: return nil
         }
     }
@@ -339,7 +346,7 @@ extension AppModel {
     /// In Tabs mode the view is always a tab or an email inbox.
     func ensureTabFilter() {
         switch filter {
-        case .network, .instagram, .mail, .account, .webPage(_), .mailbox, .youtube, .stream, .history: return
+        case .network, .instagram, .mail, .account, .webPage(_), .mailbox, .youtube, .stream, .history, .imageStudio: return
         default: if let first = tabs.first ?? sidebarTabs.first { filter = first.filter }
         }
     }
@@ -397,6 +404,9 @@ extension AppModel {
                                   .map(String.init).joined(separator: ",")
             if list.count > 1 { moveOffClosedTab(index: index, in: list) }
             else { filter = .all }
+        case .imageStudio:
+            closeImageStudioTab()
+            return
         default:
             notice = "Chats share one window, so there's no tab to close here."
             AppLog.write("tab: ⌘W did nothing (chat inbox has no page)")
@@ -448,6 +458,23 @@ extension AppModel {
         AppLog.write("tab: closed the YouTube tab (⌘⇧Y opens it again)")
     }
 
+    /// Takes Image Studio off the bar. Its pictures are let go, unless it moved to its own window.
+    func closeImageStudioTab() {
+        guard imageStudioTabOpen else { return }
+        let list = allTabs
+        let index = list.firstIndex(where: { $0.filter == .imageStudio })
+        if StudioMode.shared.splitFilter == .imageStudio { StudioMode.shared.closeSplit() }
+        if filter == .imageStudio {
+            if list.count > 1 { moveOffClosedTab(index: index, in: list) } else { filter = .all }
+        }
+        imageStudioTabOpen = false
+        sidebarTabIDs.removeAll { $0 == "imagestudio" }
+        tabOrderRaw = tabOrderRaw.split(separator: ",").filter { $0 != "imagestudio" }
+                              .map(String.init).joined(separator: ",")
+        ImageStudioWindow.cleanUpIfClosed()
+        AppLog.write("tab: closed the Image Studio tab")
+    }
+
     /// Step to the tab beside one that stays in the bar (it is closed, not removed): the next one
     /// in the same place (top bar or sidebar), as drawn.
     private func moveOffClosedTab(index: Int?, in list: [AppTab]) {
@@ -486,6 +513,8 @@ extension AppModel {
             notice = "Stream's player already stops when you leave the tab."
         case .history:
             notice = "History is just a list; there is no page to unload."
+        case .imageStudio:
+            notice = "Close the Image Studio tab to free its pictures."
         case .network, .all, .work, .personal, .archive, .lowPriority, .mail, .account, .mailbox:
             notice = "Chats share one Frequency process; there is no separate page to unload."
         }
@@ -615,6 +644,7 @@ struct TabContextMenu: View {
                                              extra: ["kind": tab.filter.telemetryKind, "via": via])
         }
         Button("Open in Separate Window") {
+            if ImageStudioWindow.poppedOut(tab.filter) { return }
             model.popoutFilter = tab.filter
             openWindow(id: "tab-popout")
             AppLog.write("window: tab opened separately")
@@ -768,7 +798,7 @@ struct TabContextMenu: View {
 
     static func isClosable(_ t: AppTab) -> Bool {
         switch t.filter {
-        case .webPage, .youtube, .history: return true
+        case .webPage, .youtube, .history, .imageStudio: return true
         default: return false
         }
     }
@@ -782,6 +812,8 @@ struct TabContextMenu: View {
             BrowserModel.shared.close(id) // also moves off the page if it was the one showing
         case .youtube:
             model.closeYouTubeTab()
+        case .imageStudio:
+            model.closeImageStudioTab()
         case .history:
             if model.filter == .history {
                 model.closeCurrentTab()

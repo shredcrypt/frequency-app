@@ -4,7 +4,7 @@ import WebKit
 /// Why a task ended before its last step.
 enum AgentStop: Error {
     /// You paused it, wrote a note and pressed Done.
-    case note(String)
+    case note(AgentNote)
     case callerGone
     /// An outbox item that was paused before anything was pressed: it goes back behind the Send button.
     case putBack
@@ -23,6 +23,8 @@ final class AgentHandoff {
     let id = UUID()
     let message: String
     var note = ""
+    /// Screenshots pasted into the note box. They go back with the note.
+    let pictures = AgentNotePictures()
     /// Profile 3: the real browser tab the person finishes the step in (nil = the "Your turn" window).
     var tabID: String?
     @ObservationIgnored private var waiter: CheckedContinuation<Outcome, Never>?
@@ -275,19 +277,68 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
         var clicked: [String] = []
         var results: [String] = []
         var chat: [[String: Any]]?
+        /// Web, Profile 2, Fansly and Instagram: a page that is only an "are you human" check goes to the person, once.
+        /// Nil when there is no check, or it is passed. Otherwise the answer has been sent and this is the reason.
+        /// It must never go back as if it were the page that was asked for.
+        func stoppedByCheck() async throws -> String? {
+            guard !AgentJob.hasOwnTabs(job.site), AgentJob.humanCheck(await hidden.signs()) else { return nil }
+            var outcome = AgentHandoff.Outcome.done
+            if fromPerson.isEmpty {
+                let host = hidden.web?.url?.host ?? url.host ?? "This site"
+                AppLog.write("agent: \"are you human\" check on \(host); asking the person")
+                let message = "\(host) wants to know you are human. Tick the box or do the small test here. It goes on by itself when the real page shows. If it doesn't, press Done."
+                let answer = await handOff(hidden, message: message, seconds: job.wait, label: label, site: job.site, url: url) {
+                    let signs = await hidden.signs()
+                    return !signs.text.isEmpty && !AgentJob.humanCheck(signs)
+                }
+                fromPerson = answer.note.reply.merging(["handedOff": true]) { _, new in new }
+                outcome = answer.outcome
+                try await gate()
+                if outcome == .done {
+                    // After Done the site can need a moment to open the real page.
+                    for _ in 0..<8 where AgentJob.humanCheck(await hidden.signs()) { try await Task.sleep(for: .seconds(1)) }
+                    // Some checks end on another page (X: its home page). Nothing was pressed yet, so open the one that was asked for.
+                    if !AgentJob.humanCheck(await hidden.signs()), stepped.isEmpty, clicked.isEmpty,
+                       let now = hidden.web?.url, now.host != url.host || now.path != url.path {
+                        do { try await hidden.navigate(url, timeout: TimeInterval(job.seconds)) } catch AgentPageError.timedOut {
+                            AppLog.write("agent: the page didn't finish loading; carrying on with what it shows")
+                        }
+                    }
+                    if !AgentJob.humanCheck(await hidden.signs()) {
+                        AppLog.write("agent: \"are you human\" check passed")
+                        return nil
+                    }
+                }
+            }
+            var reply = await pageReply(job, hidden: hidden, url: url)
+            reply["ok"] = false
+            reply["stillBlocked"] = "an \"are you human\" check"
+            reply["error"] = (outcome == .done ? "" : notDone(outcome) + " ") + "The site still shows its \"are you human\" check, so the page that was asked for was not read."
+            reply["stepsDone"] = stepped
+            reply["clicked"] = clicked
+            reply["results"] = results
+            send(reply.merging(fromPerson) { _, new in new })
+            AppLog.write("agent: \"are you human\" check not passed")
+            return outcome == .done ? "still shows its \"are you human\" check" : shortNotDone(outcome)
+        }
         do {
+            let gently = AgentJob.mayLoadGently(job) ? await QuietLoad.wanted() : false
             try await gate()
             do {
-                try await hidden.load(url, for: self, store: store, timeout: TimeInterval(job.seconds), likeATab: AgentJob.hasOwnTabs(job.site), isolatedTunnel: target.isolatedTunnel)
+                try await hidden.load(url, for: self, store: store, timeout: TimeInterval(job.seconds), likeATab: AgentJob.hasOwnTabs(job.site), isolatedTunnel: target.isolatedTunnel, gently: gently)
             } catch AgentPageError.timedOut where AgentJob.hasOwnTabs(job.site) || job.op == "handoff" {
                 // Some sign-in pages never report "finished". What has been drawn is still usable.
                 AppLog.write("agent: the page didn't finish loading; carrying on with what it shows")
+            } catch AgentPageError.timedOut {
+                // A check that never reports "finished" is still one the person can do.
+                guard AgentJob.humanCheck(await hidden.signs()) else { throw AgentPageError.timedOut }
             }
             try await gate()
-            // Sites behind Cloudflare first show "Just a moment..." and then reload into the real page.
-            let challengeEnd = Date().addingTimeInterval(TimeInterval(min(job.seconds, 30)))
+            // Sites behind Cloudflare first show "Just a moment..." and then reload into the real page. Most do within
+            // a few seconds; one that hasn't after 12 wants a click. A handoff shows the page to the person right away.
+            let challengeEnd = Date().addingTimeInterval(TimeInterval(min(job.seconds, 12)))
             var waited = false
-            while Date() < challengeEnd, AgentJob.isBotCheck(title: (try? await hidden.title()) ?? "") {
+            while job.op != "handoff", Date() < challengeEnd, AgentJob.isBotCheck(title: (try? await hidden.title()) ?? "") {
                 if !waited { task.update("\(label) · waiting for the site's bot check…") }
                 waited = true
                 try await Task.sleep(for: .seconds(1))
@@ -301,7 +352,7 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
                 let message = job.message.isEmpty ? "Finish this step on \(url.host ?? "this page"), then press Done." : job.message
                 let answer = await handOff(hidden, message: message, seconds: job.wait, label: label, inTab: AgentJob.hasOwnTabs(job.site), site: job.site, url: url)
                 var reply = await pageReply(job, hidden: hidden, url: url)
-                reply["userNote"] = answer.note
+                reply.merge(answer.note.reply) { _, new in new }
                 reply["handedOff"] = true
                 if answer.outcome != .done {
                     reply["ok"] = false
@@ -313,7 +364,7 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
             if AgentJob.hasOwnTabs(job.site), let wall = try await pageWall(hidden) {
                 let message = "\(who) hit \(wall) on \(hidden.web?.url?.host ?? url.host ?? "this site"). Finish it here, then press Done."
                 let answer = await handOff(hidden, message: message, seconds: job.wait, label: label, inTab: AgentJob.hasOwnTabs(job.site), site: job.site, url: url)
-                fromPerson = ["handedOff": true, "userNote": answer.note]
+                fromPerson = answer.note.reply.merging(["handedOff": true]) { _, new in new }
                 if answer.outcome != .done {
                     var reply = await pageReply(job, hidden: hidden, url: url)
                     reply["ok"] = false
@@ -336,6 +387,7 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
                 }
                 if let still = try await pageWall(hidden) { fromPerson["stillBlocked"] = still }
             }
+            if let why = try await stoppedByCheck() { return (why, nil) }
             if !job.chat.isEmpty {
                 task.update("Opening the chat with @\(job.chat)…")
                 try await openChat(hidden, user: job.chat)
@@ -348,6 +400,7 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
                 try mayPress(hidden)
                 task.update("\(label) · \(step)")
                 if let reason = try await hidden.click(step, until: Date().addingTimeInterval(12)) {
+                    if let why = try await stoppedByCheck() { return (why, nil) }
                     let missing = reason == AgentPage.notThere
                     let message = (missing ? "Couldn't find \"\(step)\" on the page." : "Couldn't press \"\(step)\" (\(reason)).") + " The window you are using was left as it is."
                     let reply: [String: Any] = ["id": job.id, "ok": false, "error": message, "youAreUsingFrequency": NSApp.isActive]
@@ -378,6 +431,7 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
                         let (selector, text) = AgentJob.typeTarget(step.body) ?? ("", "")
                         let typed = try await hidden.type(text, into: selector, until: Date().addingTimeInterval(12))
                         if let reason = typed.problem {
+                            if let why = try await stoppedByCheck() { return (why, nil) }
                             let message = "Couldn't type into \"\(selector)\" (\(reason)). The window you are using was left as it is."
                             var reply: [String: Any] = ["id": job.id, "ok": false, "error": message, "clicked": clicked, "results": results,
                                                         "youAreUsingFrequency": NSApp.isActive]
@@ -416,6 +470,7 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
                         try await Task.sleep(for: .milliseconds(500))
                     }
                     if !ok {
+                        if let why = try await stoppedByCheck() { return (why, nil) }
                         let seconds = max(Int((Date().timeIntervalSince(began) - pausedFor).rounded()), 0)
                         let message = AgentJob.gaveUp(step.body, seconds: seconds, limit: limit, scriptError: scriptError)
                         // What the page shows instead, so nobody has to ask a second time just to look.
@@ -436,6 +491,7 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
                 task.update("\(label) · click")
                 let hit = try await hidden.nativeClick(target, until: Date().addingTimeInterval(12))
                 if let reason = hit {
+                    if let why = try await stoppedByCheck() { return (why, nil) }
                     let message = "Couldn't click \"\(target)\" (\(reason)). The window you are using was left as it is."
                     let reply: [String: Any] = ["id": job.id, "ok": false, "error": message, "clicked": clicked, "results": results,
                                                 "youAreUsingFrequency": NSApp.isActive]
@@ -467,7 +523,7 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
             if AgentJob.hasOwnTabs(job.site), !job.clicks.isEmpty, let wall = try await pageWall(hidden) {
                 let message = "\(who) hit \(wall) on \(hidden.web?.url?.host ?? url.host ?? "this site"). Finish it here, then press Done."
                 let answer = await handOff(hidden, message: message, seconds: job.wait, label: label, inTab: AgentJob.hasOwnTabs(job.site), site: job.site, url: url)
-                fromPerson = ["handedOff": true, "userNote": answer.note]
+                fromPerson = answer.note.reply.merging(["handedOff": true]) { _, new in new }
                 if answer.outcome != .done {
                     var reply = await pageReply(job, hidden: hidden, url: url)
                     reply["ok"] = false
@@ -477,6 +533,7 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
                     return (shortNotDone(answer.outcome), nil)
                 }
             }
+            if let why = try await stoppedByCheck() { return (why, nil) }
             task.update("Reading the page text…")
             try await gate()
             let text: String
@@ -508,8 +565,8 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
             AppLog.write("agent: read finished site=\(job.site) account=\(who) chars=\(text.count)")
             return (nil, "\(text.count.formatted()) characters read")
         } catch AgentStop.note(let note) {
-            send(["ok": false, "interrupted": true, "userNote": note, "stepsDone": stepped, "clicked": clicked, "results": results,
-                  "error": "The person paused this and left a note. Nothing after stepsDone and clicked was done. Follow the note before doing anything else here: \(note)"])
+            send(note.reply.merging(["ok": false, "interrupted": true, "stepsDone": stepped, "clicked": clicked, "results": results,
+                                     "error": "The person paused this and left a note. Nothing after stepsDone and clicked was done. Follow the note before doing anything else here: \(note.said)"]) { _, new in new })
             AppLog.write("agent: stopped for a note after \(stepped.count) steps and \(clicked.count) clicks")
             return ("stopped for your note", nil)
         } catch AgentStop.callerGone {
@@ -580,8 +637,10 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
     /// window (one page, never a second copy), so sign-ins, Google pop-ups and typing work like any
     /// normal page, and what the task reads afterwards is exactly what you left on screen.
     /// Other accounts, or no main window to put a tab in: the "Your turn" window.
+    /// `passed`: looked at while waiting. Once it says yes twice in a row, that counts as Done (not while a note is being written).
     private func handOff(_ hidden: AgentPage, message: String, seconds: Int, label: String,
-                         inTab: Bool = false, site: String = "profile3", url: URL) async -> (outcome: AgentHandoff.Outcome, note: String) {
+                         inTab: Bool = false, site: String = "profile3", url: URL,
+                         passed: (@MainActor () async -> Bool)? = nil) async -> (outcome: AgentHandoff.Outcome, note: AgentNote) {
         let handoff = AgentHandoff(message: message)
         let wasOpen = AgentWindowController.shared.isOpen
         let mainWindowUp = NSApp.windows.contains { PageLayerRepair.isMainBrowserWindow($0) && $0.isVisible && !$0.isMiniaturized && $0.canBecomeMain }
@@ -603,7 +662,19 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
         }
         Notifier.shared.agentNeedsYou(message)
         AppLog.write("agent: waiting for you\(tab.isEmpty ? "" : " in a \(label) tab"), up to \(seconds) s")
+        let watch = passed.map { passed in
+            Task { @MainActor in
+                var clear = 0
+                while clear < 2 {
+                    try? await Task.sleep(for: .seconds(1))
+                    if Task.isCancelled { return }
+                    clear = await passed() && handoff.note.isEmpty && handoff.pictures.isEmpty ? clear + 1 : 0
+                }
+                handoff.finish(.done)
+            }
+        }
         let outcome = await handoff.wait(seconds: seconds)
+        watch?.cancel()
         AppLog.write("agent: stopped waiting for you: \(outcome.rawValue)")
         task.setHandoff(nil)
         setState("running")
@@ -616,7 +687,7 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
             // The tab stays open, and it is the page the task reads next: nothing is reloaded.
             AgentWindowController.shared.handoffEnded(closeWindow: false)
         }
-        return (outcome, handoff.note)
+        return (outcome, AgentNote(text: handoff.note, pictures: handoff.pictures.files.map(\.path)))
     }
 
     private func notDone(_ outcome: AgentHandoff.Outcome) -> String {
@@ -650,6 +721,8 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     // MARK: The page's own callbacks
+
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) { page?.quiet?.slowDown() }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) { succeedLoad() }
 

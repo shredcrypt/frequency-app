@@ -107,6 +107,24 @@ func TestTimeAdvanceFreesSlots(t *testing.T) {
 	}
 }
 
+func TestLimiterCompact(t *testing.T) {
+	start := time.UnixMilli(20_000_000)
+	l, now := newTestLimiter(start)
+	ctx := context.Background()
+	for i := int64(1); i <= 48; i++ {
+		_ = l.Reserve(ctx, Request{AccountID: 1, Network: "whatsapp", ChatID: i, Actions: []Action{Message}})
+	}
+	// Advance past MaxWindow so all buckets expire and compact.
+	*now = start.Add(MaxWindow + time.Hour)
+	l.Compact()
+	l.mu.Lock()
+	n, peak := len(l.events), l.peakEvents
+	l.mu.Unlock()
+	if n != 0 || peak != 0 {
+		t.Fatalf("expected limiter events compacted after expiry, got len=%d peak=%d", n, peak)
+	}
+}
+
 func BenchmarkReserveHighVolume(b *testing.B) {
 	start := time.UnixMilli(10_000_000)
 	l, now := newTestLimiter(start)

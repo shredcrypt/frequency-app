@@ -114,6 +114,7 @@ struct MemoryPanel: View {
         case .youtube: return "play.rectangle"
         case .stream: return "film.stack"
         case .history: return "clock.arrow.circlepath"
+        case .imageStudio: return "sparkles.rectangle.stack"
         case .instagram: return "bubble.left.and.bubble.right"
         default: return "message"
         }
@@ -137,6 +138,8 @@ struct MemoryPanel: View {
             return "Player stops when you leave the tab"
         case .history:
             return "A local list — no page loaded"
+        case .imageStudio:
+            return "Shares Frequency's memory. Freed when you close it"
         case .network, .all, .work, .personal, .archive, .lowPriority, .mail, .account, .mailbox:
             return "Shared with all chats in Frequency"
         }
@@ -154,6 +157,8 @@ struct MemoryPanel: View {
             return 0 // the player reports its own number while it is active
         case .history:
             return 0 // SwiftUI list, no separate page
+        case .imageStudio:
+            return 0 // counted in Frequency itself
         case .network, .all, .work, .personal, .archive, .lowPriority, .mail, .account, .mailbox:
             return sample.appMB
         }

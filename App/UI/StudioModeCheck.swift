@@ -144,7 +144,7 @@ enum StudioModeCheck {
         check("studio_split_opened", splitOpened,
               "was=\(initialPrimary) left=\(AppModel.shared.filter) right=\(String(describing: firstSplit))")
 
-        StudioMode.shared.openSplit(initialPrimary)
+        StudioMode.shared.openSplit(AppModel.shared.filter)
         try? await Task.sleep(for: .milliseconds(100))
         check("studio_split_prevents_duplicate",
               StudioMode.shared.splitFilter != nil && StudioMode.shared.splitFilter != AppModel.shared.filter)
@@ -397,6 +397,24 @@ enum StudioModeCheck {
         try? await Task.sleep(for: .milliseconds(450))
         hideNonCheckWindows()
         if captureWindow(win, to: outURL.appendingPathComponent("04-browser-home-toolbar.png")) { captured += 1 }
+
+        // Image Studio as a tab: full width, then squeezed beside a chat.
+        ImageStudioWindow.hiddenForCheck = true
+        ImageStudioWindow.show()
+        let demo = ImageStudioHistoryItem.forCheck
+        ImageStudioStore.shared.history = [demo]
+        ImageStudioStore.shared.selectedItemID = demo.id
+        ImageStudioStore.shared.currentImage = demo.image
+        ImageStudioStore.shared.currentSourceImage = demo.sourceImage
+        try? await Task.sleep(for: .milliseconds(600))
+        if captureWindow(win, to: outURL.appendingPathComponent("07-image-studio-tab.png")) { captured += 1 }
+        model.filter = .network("signal")
+        studio.openSplit(.imageStudio)
+        try? await Task.sleep(for: .milliseconds(600))
+        if captureWindow(win, to: outURL.appendingPathComponent("08-image-studio-split.png")) { captured += 1 }
+        studio.closeSplit()
+        model.closeImageStudioTab()
+        ImageStudioWindow.hiddenForCheck = false
         AgentActivity.shared.update(nil)
         win.title = "Frequency"
         win.titleVisibility = .hidden

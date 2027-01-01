@@ -46,6 +46,9 @@ struct CommandPalette: View {
            cleanWords.allSatisfy({ "clean photo image metadata exif watermark synthid strip remove".contains($0) }) {
             out.append(PaletteItem(id: "cmd-clean", title: "Clean Photo…", subtitle: "Remove hidden data and pixel marks", symbol: "wand.and.stars", network: nil) { CleanWindow.show() })
         }
+        if q.count >= 2, "image studio picture generate".contains(q) {
+            out.append(PaletteItem(id: "cmd-imagestudio", title: "Image Studio", subtitle: "Make or edit a picture", symbol: "sparkles.rectangle.stack", network: nil) { ImageStudioWindow.show() })
+        }
         for c in hits.chats {
             out.append(PaletteItem(id: "chat-\(c.id)", title: c.title, subtitle: Networks.name(c.network), symbol: "bubble.left", network: c.network) {
                 if model.filter == .archive || { if case .instagram = model.filter { return true }; return false }() { model.filter = .all }
@@ -582,6 +585,9 @@ private struct UniversalCommandBar: View {
         }
         add("act-clean", "Clean Photo…", nil, "wand.and.stars", .teal, "metadata exif watermark synthid strip remove") {
             CleanWindow.show()
+        }
+        add("act-imagestudio", "Image Studio", nil, "sparkles.rectangle.stack", .indigo, "picture generate edit openrouter seedream ai photo") {
+            ImageStudioWindow.show()
         }
         add("act-mail", "New Email", "⌘N", "square.and.pencil", .blue, "compose") {
             model.compose(.new(accountID: nil))

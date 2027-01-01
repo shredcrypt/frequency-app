@@ -168,6 +168,8 @@ func seedTestContacts(t *testing.T, e *Engine) {
 	if err := e.store.SetSetting(ctx, "ai.persona", `{"place":"Toronto","tz":"America/Toronto"}`); err != nil {
 		t.Fatal(err)
 	}
+	// As the app does when the setting changes: a background read may have cached the empty one already.
+	e.aiInvalidatePersona()
 	for _, c := range testContacts {
 		b, _ := json.Marshal(c)
 		if _, _, err := e.handleAI(ctx, "ai.setContact", b); err != nil {

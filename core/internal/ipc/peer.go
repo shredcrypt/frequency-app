@@ -42,14 +42,15 @@ type Handler func(method string, params json.RawMessage) (any, error)
 type EventHandler func(event string, data json.RawMessage)
 
 type Peer struct {
-	r       *bufio.Reader
-	w       io.Writer
-	wmu     sync.Mutex
-	nextID  atomic.Int64
-	pmu     sync.Mutex
-	pending map[int64]chan frame
-	closed  chan struct{}
-	once    sync.Once
+	r           *bufio.Reader
+	w           io.Writer
+	wmu         sync.Mutex
+	nextID      atomic.Int64
+	pmu         sync.Mutex
+	pending     map[int64]chan frame
+	peakPending int
+	closed      chan struct{}
+	once        sync.Once
 }
 
 func NewPeer(r io.Reader, w io.Writer) *Peer {
@@ -125,11 +126,19 @@ func (p *Peer) dispatch(f frame, h Handler, ev EventHandler) {
 	case f.ID != 0:
 		p.pmu.Lock()
 		ch := p.pending[f.ID]
-		delete(p.pending, f.ID)
+		p.deletePendingLocked(f.ID)
 		p.pmu.Unlock()
 		if ch != nil {
 			ch <- f
 		}
+	}
+}
+
+func (p *Peer) deletePendingLocked(id int64) {
+	delete(p.pending, id)
+	if len(p.pending) == 0 && p.peakPending >= 64 {
+		p.pending = map[int64]chan frame{}
+		p.peakPending = 0
 	}
 }
 
@@ -158,10 +167,13 @@ func (p *Peer) Call(method string, params any, out any) error {
 	ch := make(chan frame, 1)
 	p.pmu.Lock()
 	p.pending[id] = ch
+	if len(p.pending) > p.peakPending {
+		p.peakPending = len(p.pending)
+	}
 	p.pmu.Unlock()
 	if err := p.writeValue(outFrame{ID: id, Method: method, Params: params}); err != nil {
 		p.pmu.Lock()
-		delete(p.pending, id)
+		p.deletePendingLocked(id)
 		p.pmu.Unlock()
 		return err
 	}
@@ -176,7 +188,7 @@ func (p *Peer) Call(method string, params any, out any) error {
 		return nil
 	case <-p.closed:
 		p.pmu.Lock()
-		delete(p.pending, id)
+		p.deletePendingLocked(id)
 		p.pmu.Unlock()
 		return io.ErrClosedPipe
 	}

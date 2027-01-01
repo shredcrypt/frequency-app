@@ -4,7 +4,10 @@ A native Mac app that puts your chats, email and browser in one window: iMessage
 Messenger, LinkedIn, Gmail and other email, Instagram, Fansly, Fanvue and YouTube. Everything runs on your Mac.
 There is no Frequency server and no Frequency account.
 
-This copy starts empty. It contains nobody's chats, logins, contacts or keys: you connect your own accounts.
+It starts empty: you connect your own accounts, and your chats, logins and keys stay on your Mac. Free and open source (AGPL-3.0).
+
+Frequency is made by one person and isn't affiliated with any of these services. It talks to some of them in ways they don't
+officially offer, so use it with accounts you would be fine having checked or limited.
 
 ## Install
 
@@ -18,7 +21,7 @@ This copy starts empty. It contains nobody's chats, logins, contacts or keys: yo
 **Then**
 
 ```
-git clone https://github.com/shredcrypt/frequency-mac.git ~/Frequency
+git clone https://github.com/shredcrypt/frequency-app.git ~/Frequency
 cd ~/Frequency
 ./setup.sh
 ```
@@ -69,7 +72,7 @@ Never ask the person to paste passwords or keys into a chat. They type them into
 - Instagram: **Save Video** at the top right saves the video on screen to Downloads. Right-click on a video works too.
 - Language: **Settings → Layout**, English or 繁體中文 (Traditional Chinese).
 - The message box can sit at the top of a chat instead of the bottom: **Settings → Chat**, or ⌥⌘B.
-- What an AI tool may do on websites through Frequency: **Settings → AI on Websites**.
+- AI tools on your Mac can read pages and search mail through Frequency only after you turn that on: **Settings → AI on Websites**.
 
 The browser has your main profile plus Profile 2, 3 and 4. Each keeps its own sign-ins, so you can use several accounts of
 one site at the same time.
@@ -91,12 +94,29 @@ By hand, and **once if your copy is from before 28 December 2026** (its button s
 
 ```
 cd ~/Frequency
-git fetch https://github.com/shredcrypt/frequency-mac.git main
+git fetch https://github.com/shredcrypt/frequency-app.git main
 git merge --autostash FETCH_HEAD
 ./setup.sh
 ```
 
 If Frequency is open, it shows a **Restart to Update** button when the new version is ready.
+
+## Privacy
+
+Everything stays on your Mac. There is no Frequency server, no account, no tracking and no crash reports, and nothing about you
+is sent to the people who make it. You can check: all the code is here. These are the only times it goes online:
+
+- **The services and websites you use**, directly from your Mac with your own sign-ins.
+- **GitHub**, to see if there is a newer version.
+- **AI replies, only if you add your own key:** the chat being answered goes to the AI company you chose (OpenRouter, Groq, Google or
+  Mistral). Free models there may keep what they get, so leave this off for private chats.
+- **Stream, GIFs and Image Studio**, only when you use them: Stremio, Tenor or GIPHY, and OpenRouter.
+- **Your own VPN file for Instagram, only if you add one:** Frequency asks Cloudflare, ipify or icanhazip which address is showing, to
+  be sure the VPN works.
+- **Cloudflare's address lookup**, only when your network can't find a website.
+
+Mail pictures are blocked until you load them, so senders can't see when you read. The log files never leave your Mac, and a local usage
+log is off unless you turn it on. What the AI drafted is kept in your encrypted library, to learn your style.
 
 ## Where your things are
 
@@ -108,7 +128,14 @@ To remove Frequency and every sign-in in it, quit it, then delete `/Applications
 item "Frequency saved keys" in the Keychain Access app. On your phone, also remove Frequency from the linked devices of WhatsApp
 and Signal.
 
-## Licences
+## Your own changes
 
-Frequency includes [mautrix-signal](https://github.com/mautrix/signal) and uses
+Change what you like in your copy: it stays on your Mac. Nothing goes to GitHub unless you push it, and only to your own fork.
+To offer a change to everyone, fork the repository, push a branch and open a pull request. Use made-up names and addresses in
+tests, and never include anything out of your library, logs or accounts. Bugs and ideas: open an issue, without chats,
+addresses or full logs in it.
+
+## Licence
+
+Frequency is under the [GNU AGPL-3.0](LICENSE). It includes [mautrix-signal](https://github.com/mautrix/signal) and uses
 [libsignal](https://github.com/signalapp/libsignal), both AGPL-3.0. If you pass the app on, its source code has to go with it.

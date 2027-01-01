@@ -69,23 +69,11 @@ struct ConversationView: View {
     private func rows(_ activeMessages: [MessageRow], newestFirst: Bool) -> some View {
         let studioChrome = StudioMode.shared.showChrome
         let drawn = ChatOrder.drawn(activeMessages, newestFirst: newestFirst)
+        let layout = overrideMessages == nil ? model.messageLayout : ConversationLayoutSnapshot.build(from: activeMessages)
+        let lastMine = layout.lastMineID
+        let inListByRemote = layout.inListByRemote
         return LazyVStack(spacing: studioChrome ? 1 : 2) {
             if !newestFirst { olderSpinner }
-            let lastMine = activeMessages.last(where: \.isFromMe)?.id
-            let inListByRemote: [String: MessageRow] = {
-                guard activeMessages.contains(where: { r in
-                    guard let reply = r.replyTo else { return false }
-                    return !reply.isEmpty
-                }) else { return [:] }
-                var map: [String: MessageRow] = [:]
-                map.reserveCapacity(activeMessages.count)
-                for item in activeMessages {
-                    if let rid = item.remoteID, !rid.isEmpty {
-                        map[rid] = item
-                    }
-                }
-                return map
-            }()
             ForEach(Array(drawn.enumerated()), id: \.element.id) { i, m in
                 let above = i > 0 ? drawn[i - 1] : nil
                 let showHeader = ChatOrder.startsBlock(m.ts, above: above?.ts)
@@ -596,6 +584,11 @@ struct AttachmentView: View {
         }
         .overlay { if downloading && image != nil { ProgressView().controlSize(.small) } }
         .task(id: "\(attachment.id)|\(attachment.localPath ?? "")|\(attempt)") { await load() }
+        .onDisappear {
+            if isPicture || (!attachment.mime.hasPrefix("video/") && attachment.localPath != nil) {
+                image = nil
+            }
+        }
     }
 
     /// Grey box while the photo loads; if it can't load, says why with a Try Again button. Clicking it always works.

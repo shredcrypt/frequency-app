@@ -524,8 +524,8 @@ final class UsageTelemetry {
     @ObservationIgnored private var lifecycleObservers: [NSObjectProtocol] = []
 
     private init() {
-        let saved = UserDefaults.standard.object(forKey: Self.enabledKey) as? Bool ?? true
-        enabled = saved
+        // Off until the person turns it on. The file stays on this Mac either way: nothing sends it anywhere.
+        enabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
         let url = AppHome.supportURL(bundleID: AppHome.bundleID).appendingPathComponent("usage-telemetry.jsonl")
         storage = TelemetryStorage(fileURL: url)
 

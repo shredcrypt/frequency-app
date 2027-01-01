@@ -37,14 +37,16 @@ final class Database: @unchecked Sendable {
 
         let rc = sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil)
         guard rc == SQLITE_OK else { throw DBError.open(rc) }
+        // Disable per-page mlock/memset_s before key setup (matching Go core).
+        try execUnlocked("PRAGMA cipher_memory_security = OFF")
         // Same key form as the core (SQLCipher `hexkey`: the 32 Keychain bytes, stretched with PBKDF2).
         try execUnlocked("PRAGMA hexkey = '\(key.hex)'")
         try execUnlocked("PRAGMA query_only = 1")
-        try execUnlocked("PRAGMA cache_size = -4000")
+        try execUnlocked("PRAGMA cache_size = -4096")
         try execUnlocked("PRAGMA temp_store = MEMORY")
         try execUnlocked("PRAGMA busy_timeout = 3000")
-        _ = try queryUnlocked("SELECT count(*) FROM sqlite_master", cache: false) { _ in 0 } // verify the key — fail loudly
-        let cols = (try? queryUnlocked("PRAGMA table_info(chats)", cache: false) { $0.string(1) }) ?? []
+        // Single startup query verifies the encryption key (fails loudly on wrong key) and reads schema flags.
+        let cols = try queryUnlocked("PRAGMA table_info(chats)", cache: false) { $0.string(1) }
         self.setHasMailFlags(cols.contains("mail_flags"))
     }
 

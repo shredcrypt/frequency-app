@@ -23,14 +23,17 @@ import (
 // Messages show in the timeline immediately; if the rate limiter says wait, they carry a small clock
 // (status "queued", queued_until) and go out when their slot arrives.
 type outbox struct {
-	e       *Engine
-	mu      sync.Mutex
-	items   map[int64]*store.OutboxItem // message id -> item
-	running map[int64]*delivery         // handed to a worker
-	wake    chan struct{}
-	workers map[lane]chan *store.OutboxItem
-	best    map[int64]int64 // message id -> most bytes uploaded in any failed try
-	ctx     context.Context
+	e         *Engine
+	mu        sync.Mutex
+	items     map[int64]*store.OutboxItem // message id -> item
+	running   map[int64]*delivery         // handed to a worker
+	wake      chan struct{}
+	workers   map[lane]chan *store.OutboxItem
+	best        map[int64]int64 // message id -> most bytes uploaded in any failed try
+	peakItems   int
+	peakRunning int
+	peakBest    int
+	ctx         context.Context
 }
 
 // lane: each account sends its messages one after another, and its files one after another, side by
@@ -87,6 +90,9 @@ func (o *outbox) load(ctx context.Context) error {
 		}
 		o.items[it.MessageID] = &it
 	}
+	if len(o.items) > o.peakItems {
+		o.peakItems = len(o.items)
+	}
 	o.mu.Unlock()
 	o.poke()
 	return nil
@@ -113,8 +119,41 @@ func (o *outbox) put(ctx context.Context, it store.OutboxItem) error {
 func (o *outbox) enqueueLoaded(it store.OutboxItem) {
 	o.mu.Lock()
 	o.items[it.MessageID] = &it
+	if len(o.items) > o.peakItems {
+		o.peakItems = len(o.items)
+	}
 	o.mu.Unlock()
 	o.poke()
+}
+
+// compact recreates outbox maps when they have shrunk far below peak so Go releases old bucket arrays.
+func (o *outbox) compact() {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if n := len(o.items); (n == 0 && o.peakItems >= 32) || (o.peakItems >= 128 && n <= o.peakItems/4) {
+		fresh := make(map[int64]*store.OutboxItem, n)
+		for k, v := range o.items {
+			fresh[k] = v
+		}
+		o.items = fresh
+		o.peakItems = n
+	}
+	if n := len(o.running); (n == 0 && o.peakRunning >= 32) || (o.peakRunning >= 128 && n <= o.peakRunning/4) {
+		fresh := make(map[int64]*delivery, n)
+		for k, v := range o.running {
+			fresh[k] = v
+		}
+		o.running = fresh
+		o.peakRunning = n
+	}
+	if n := len(o.best); (n == 0 && o.peakBest >= 32) || (o.peakBest >= 128 && n <= o.peakBest/4) {
+		fresh := make(map[int64]int64, n)
+		for k, v := range o.best {
+			fresh[k] = v
+		}
+		o.best = fresh
+		o.peakBest = n
+	}
 }
 
 // sendNow is the "Send now" override from right-clicking a queued bubble.
@@ -232,6 +271,9 @@ func (o *outbox) dispatchDue() time.Time {
 		select {
 		case w <- it:
 			o.running[it.MessageID] = &delivery{done: make(chan struct{})}
+			if len(o.running) > o.peakRunning {
+				o.peakRunning = len(o.running)
+			}
 		default: // a full lane must never freeze the app: look again shortly
 			if soon := now + 1000; next == 0 || soon < next {
 				next = soon
@@ -279,6 +321,9 @@ func (o *outbox) deliver(it *store.OutboxItem) {
 	if d == nil {
 		d = &delivery{done: make(chan struct{})}
 		o.running[it.MessageID] = d
+		if len(o.running) > o.peakRunning {
+			o.peakRunning = len(o.running)
+		}
 	}
 	d.cancel = cancel
 	stopped := d.stopped
@@ -427,6 +472,9 @@ func (o *outbox) deliver(it *store.OutboxItem) {
 	o.mu.Lock()
 	if err != nil && uploaded > o.best[msg.ID] {
 		o.best[msg.ID] = uploaded
+		if len(o.best) > o.peakBest {
+			o.peakBest = len(o.best)
+		}
 		it.Attempts = 0 // more of the file went up than ever before: that is progress, not the same failure again
 	} else if err == nil {
 		delete(o.best, msg.ID)

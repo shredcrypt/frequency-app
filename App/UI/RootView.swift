@@ -122,6 +122,7 @@ struct RootView: View {
         .onChange(of: model.popOutRequest) { _, wanted in
             guard let wanted else { return }
             model.popOutRequest = nil
+            if ImageStudioWindow.poppedOut(wanted) { return }
             model.popoutFilter = wanted
             openWindow(id: "tab-popout")
             AppLog.write("window: tab opened separately (dropped on the button)")
@@ -216,6 +217,7 @@ struct RootView: View {
                 ToolbarItemGroup { StudioToolbarNavigate() }
                 ToolbarItemGroup {
                     MainToolbarButtons { filter in
+                        if ImageStudioWindow.poppedOut(filter) { return }
                         model.popoutFilter = filter
                         openWindow(id: "tab-popout")
                         AppLog.write("window: tab opened separately")
@@ -406,7 +408,7 @@ extension InboxFilter {
     /// Filters that take over the whole detail column (no chat list beside them).
     var isFullPane: Bool {
         switch self {
-        case .instagram, .webPage(_), .youtube, .stream, .history: return true
+        case .instagram, .webPage(_), .youtube, .stream, .history, .imageStudio: return true
         default: return false
         }
     }
@@ -437,6 +439,8 @@ struct PaneHost: View {
                 StreamPane().snooped(12)
             case .history:
                 BrowserHistoryPane().snooped(12)
+            case .imageStudio:
+                ImageStudioView(inTab: true).snooped(12)
             default:
                 if !showChatList {
                     ChatDetailPane()

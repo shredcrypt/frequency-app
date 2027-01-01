@@ -3,6 +3,47 @@ import Foundation
 import LocalAuthentication
 import WebKit
 
+/// Bounded snapshot cache for sleeping browser tabs so switching back renders immediately in 1 frame
+/// while the WKWebView rehydrates underneath.
+@MainActor
+@Observable
+final class TabSnapshotCache {
+    static let shared = TabSnapshotCache()
+    private(set) var clearGeneration: UInt64 = 0
+    private var versions: [String: UInt64] = [:]
+    @ObservationIgnored private let cache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.totalCostLimit = 24 << 20
+        return c
+    }()
+
+    private init() {}
+
+    func version(for id: String) -> UInt64 {
+        (clearGeneration << 32) | ((versions[id] ?? 0) & 0xFFFF_FFFF)
+    }
+
+    func image(for id: String) -> NSImage? {
+        cache.object(forKey: id as NSString)
+    }
+
+    func set(_ img: NSImage, for id: String, cost: Int) {
+        cache.setObject(img, forKey: id as NSString, cost: max(1, cost))
+        versions[id] = (versions[id] ?? 0) &+ 1
+    }
+
+    func remove(_ id: String) {
+        cache.removeObject(forKey: id as NSString)
+        versions.removeValue(forKey: id)
+    }
+
+    func clear() {
+        cache.removeAllObjects()
+        versions.removeAll()
+        clearGeneration &+= 1
+    }
+}
+
 /// Login fields a page just showed. The popup is anchored to the field's real position.
 struct BrowserLoginOffer: Identifiable {
     let id = UUID()
@@ -159,7 +200,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
     @ObservationIgnored private var views: [String: WKWebView] = [:]
     @ObservationIgnored private var pools: [String: WKProcessPool] = [:]
     @ObservationIgnored private var lastShownAt: [String: Date] = [:]
-    private static let maxLiveTabs = 6
+    private static let maxLiveTabs = 4
     @ObservationIgnored private var watchers: [String: [NSKeyValueObservation]] = [:]
     @ObservationIgnored private var idleTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var tokens: [String: Int] = [:]
@@ -229,6 +270,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
     @discardableResult
     func newTab(address: String? = nil, activate: Bool = true, profile2: Bool = false, profile3: Bool = false,
                 profile4: Bool = false) -> String {
+        if activate, let address, openedImageStudio(address) { return "" }
         let id = UUID().uuidString
         // A blank tab is already "open" — nothing to reload. Only a page with an address can be asleep.
         var tab = BrowserTab(id: id, title: "New page", address: "", unloaded: false,
@@ -287,6 +329,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         if tabs.first(where: { $0.id == id })?.leanTube == true { YouTubeBrowser.discard(id) }
         if StudioMode.shared.splitFilter == .webPage(id) { StudioMode.shared.closeSplit() }
         unload(id, reason: "closed")
+        TabSnapshotCache.shared.remove(id)
         tabs.removeAll { $0.id == id }
         failures[id] = nil
         if appLinkOffer?.tabID == id { appLinkOffer = nil }
@@ -368,6 +411,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
     /// Bring a page back: make its web view again if its memory was freed, then load its address.
     func wake(_ id: String) {
         cancelIdle(id)
+        TabSnapshotCache.shared.remove(id)
         guard let i = tabIndex(for: id) else { return }
         let address = tabs[i].address
         if tabs[i].unloaded { tabs[i].unloaded = false }
@@ -437,6 +481,9 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
             YouTubeBrowser.existing(id)?.hidden()
             return
         }
+        if let v = views[id] {
+            captureSnapshot(for: id, webView: v)
+        }
         pause(id)
         cancelIdle(id)
         guard !FlowMode.shared.on else { return }
@@ -493,6 +540,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
             tabs[i].profile2 = false
             tabs[i].profile3 = false
             tabs[i].profile4 = false
+            TabSnapshotCache.shared.remove(id)
         }
         if loginOffer?.tabID == id { loginOffer = nil }
         clearOTPOffer(for: id)
@@ -587,9 +635,18 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         favorite.profile
     }
 
+    /// A saved link to the old Image Studio page opens the built-in one. True when it did.
+    private func openedImageStudio(_ address: String) -> Bool {
+        guard BrowserSitePolicy.isOldImageStudioPage(address) else { return false }
+        AppLog.write("browser: an old Image Studio link opened the built-in one")
+        ImageStudioWindow.show()
+        return true
+    }
+
     /// Opens a bookmark in this tab, in the profile it was saved in. The tab changes profile before the
     /// page loads, so neither the old page nor the new one is ever asked for with the wrong sign-ins.
     func open(_ favorite: Favorite, in id: String) {
+        if openedImageStudio(favorite.url) { return }
         guard let i = tabs.firstIndex(where: { $0.id == id }) else { return }
         switch BookmarkProfiles.opening(wantedProfile(favorite), tabProfile: profile(for: id),
                                         tabIsPrivate: tabs[i].privatePage) {
@@ -681,7 +738,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     func go(_ id: String, _ address: String) {
         let raw = address.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return }
+        guard !raw.isEmpty, !openedImageStudio(raw) else { return }
         // Plain words are a Google search, not a broken URL. A real address keeps its old behaviour.
         let target = BrowserSitePolicy.localPageAddress(raw) ?? Self.searchURL(for: raw) ?? Self.normalize(raw)
         guard URL(string: target) != nil else {
@@ -776,6 +833,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     func reload(_ id: String) {
+        if let tab = tabs.first(where: { $0.id == id }), openedImageStudio(tab.address) { return }
         failures[id] = nil
         if tabs.first(where: { $0.id == id })?.leanTube == true {
             YouTubeBrowser.existing(id)?.reload()
@@ -809,6 +867,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
     /// Removes only Frequency's own saved site data. Safari is never touched.
     func clearSiteData() async {
         clearIdleTimers()
+        TabSnapshotCache.shared.clear()
         for id in tabs.map(\.id) { unload(id, reason: "clearing saved sites") }
         let savedStores = UserDefaults.standard.stringArray(forKey: Self.storeListKey) ?? []
         let uuids = savedStores.compactMap { UUID(uuidString: $0) }
@@ -1585,14 +1644,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         if loginOffer?.tabID == id { loginOffer = nil }
         clearOTPOffer(for: id)
         audioPlaying[id] = false
-        v.configuration.userContentController.removeScriptMessageHandler(
-            forName: BrowserFormRelay.name, contentWorld: BrowserFormRelay.world
-        )
-        v.configuration.userContentController.removeScriptMessageHandler(
-            forName: BrowserOpenTabRelay.name
-        )
-        v.stopLoading()
-        v.removeFromSuperview()
+        detachWebView(v)
         pools[id] = nil // drops the WebContent processes too; cookies stay in the data store
         if let i = tabIndex(for: id), !tabs[i].unloaded {
             tabs[i].unloaded = true
@@ -1600,6 +1652,50 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         let host = URL(string: tab(for: id)?.address ?? "")?.host ?? ""
         AppLog.write("browser: unloaded \(host.isEmpty ? "page" : host) (\(reason))")
         MemoryTrim.soon(after: 0.5)
+    }
+
+    /// Tears down a WKWebView safely, preserving WKUserContentController handlers/scripts if still
+    /// shared with another live tab or opener/popup web view.
+    private func detachWebView(_ webView: WKWebView) {
+        let ucc = webView.configuration.userContentController
+        let uccShared = views.values.contains { $0 !== webView && $0.configuration.userContentController === ucc }
+            || popupViews.values.contains { $0.view != nil && $0.view !== webView && $0.view?.configuration.userContentController === ucc }
+        if !uccShared {
+            ucc.removeScriptMessageHandler(forName: BrowserFormRelay.name, contentWorld: BrowserFormRelay.world)
+            ucc.removeScriptMessageHandler(forName: BrowserOpenTabRelay.name)
+            ucc.removeScriptMessageHandler(forName: WebPrint.name)
+            ucc.removeAllUserScripts()
+            ucc.removeAllContentRuleLists()
+        }
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        webView.stopLoading()
+        webView.removeFromSuperview()
+    }
+
+    private func captureSnapshot(for id: String, webView v: WKWebView) {
+        guard !isPrivatePage(id), let startAddress = tab(for: id)?.address, !startAddress.isEmpty else { return }
+        guard v.bounds.width >= 100, v.bounds.height >= 100 else { return }
+        let clearGen = TabSnapshotCache.shared.clearGeneration
+        let cfg = WKSnapshotConfiguration()
+        cfg.snapshotWidth = 640
+        cfg.afterScreenUpdates = false
+        v.takeSnapshot(with: cfg) { [weak self, weak v] image, _ in
+            Task { @MainActor in
+                guard let self, let image,
+                      TabSnapshotCache.shared.clearGeneration == clearGen,
+                      let tab = self.tab(for: id),
+                      !tab.privatePage,
+                      tab.address == startAddress,
+                      (v != nil && self.views[id] === v) || (self.views[id] == nil && tab.unloaded) else { return }
+                let rep = image.representations.first
+                let pxW = (rep?.pixelsWide ?? 0) > 0 ? rep!.pixelsWide : Int(image.size.width * 2)
+                let pxH = (rep?.pixelsHigh ?? 0) > 0 ? rep!.pixelsHigh : Int(image.size.height * 2)
+                guard pxW > 0, pxH > 0 else { return }
+                let cost = pxW * pxH * 4
+                TabSnapshotCache.shared.set(image, for: id, cost: cost)
+            }
+        }
     }
 
     /// Leaving a tab. Nothing is stopped until the page has really left the screen: a page that is
@@ -1981,6 +2077,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         if let id = tabID(for: w) {
             loading[id] = true
             failures[id] = nil
+            TabSnapshotCache.shared.remove(id)
             if loginOffer?.tabID == id { loginOffer = nil }
             clearOTPOffer(for: id)
         }
@@ -2017,7 +2114,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         // wrapped, so the code is read from the underlying error as well.
         let failing = Self.failingURL(in: ns)
         let host = failing?.host ?? URL(string: tabs.first(where: { $0.id == id })?.address ?? "")?.host ?? ""
-        let local = Self.isLocalHost(host)
+        let local = BrowserSitePolicy.isThisMac(host)
         if let dns = Self.dnsError(in: ns), !local,
            let failing, let key = failedKey(id: id, url: failing), !rescues.contains(key) {
             rescues.insert(key)
@@ -2052,14 +2149,17 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
             return
         }
         loading[id] = false
-        let address = tabs.first(where: { $0.id == id })?.address ?? ""
+        let shown = failing ?? URL(string: tabs.first(where: { $0.id == id })?.address ?? "")
         let cannotConnect = ns.code == NSURLErrorCannotConnectToHost
             || Self.dnsError(in: ns)?.code == NSURLErrorCannotConnectToHost
-        if Self.isLocalHost(host), cannotConnect {
-            failures[id] = "Nothing is running at \(address). Start your local site, then press Reload.\n\n\(error.localizedDescription)"
-        } else {
-            failures[id] = error.localizedDescription
+        if local, cannotConnect, let shown {
+            failures[id] = BrowserSitePolicy.nothingRunning(at: shown)
+            AppLog.write(BrowserSitePolicy.isSignInReturn(shown)
+                ? "browser: a sign-in couldn't finish: the app that asked for it isn't listening on this Mac any more"
+                : "browser: nothing is running at \(host)\(shown.port.map { ":\($0)" } ?? "")")
+            return
         }
+        failures[id] = error.localizedDescription
         AppLog.write("browser: page failed to load: \(error.localizedDescription)")
     }
 
@@ -2078,7 +2178,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         }
     }
 
-    private static func failingURL(in error: NSError) -> URL? {
+    static func failingURL(in error: NSError) -> URL? {
         for item in underlyingChain(error) {
             if let url = item.userInfo[NSURLErrorFailingURLErrorKey] as? URL { return url }
             if let text = item.userInfo[NSURLErrorFailingURLStringErrorKey] as? String,
@@ -2096,10 +2196,6 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
             current = next
         }
         return chain
-    }
-
-    private static func isLocalHost(_ host: String) -> Bool {
-        ["localhost", "127.0.0.1", "0.0.0.0"].contains(host.lowercased())
     }
 
     private func failedKey(id: String, url: URL) -> String? {
@@ -2458,6 +2554,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
             }
             firstStepNames[popupID] = nil
         }
+        detachWebView(webView)
         windowOwners.removeObject(forKey: webView)
     }
 

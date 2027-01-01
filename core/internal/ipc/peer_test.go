@@ -70,6 +70,23 @@ func TestPeerCallWriteErrorCleansPending(t *testing.T) {
 	}
 }
 
+func TestPeerPendingMapCompaction(t *testing.T) {
+	p := NewPeer(bytes.NewReader(nil), io.Discard)
+	p.pmu.Lock()
+	for id := int64(1); id <= 70; id++ {
+		p.pending[id] = make(chan frame, 1)
+	}
+	p.peakPending = len(p.pending)
+	for id := int64(1); id <= 70; id++ {
+		p.deletePendingLocked(id)
+	}
+	n, peak := len(p.pending), p.peakPending
+	p.pmu.Unlock()
+	if n != 0 || peak != 0 {
+		t.Fatalf("expected pending map compacted after burst drain, got len=%d peak=%d", n, peak)
+	}
+}
+
 type errWriter struct{}
 
 func (errWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }

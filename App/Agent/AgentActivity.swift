@@ -17,7 +17,7 @@ final class AgentTask: Identifiable {
     /// Set while the task is stopped, waiting for the person to do something on the live page.
     private(set) var handoff: AgentHandoff?
     /// Your note, for a task that was running when you pressed Done. It ends there.
-    @ObservationIgnored var pendingNote: String?
+    @ObservationIgnored var pendingNote: AgentNote?
     /// One follow or message you pressed Send for. No AI waits for its answer, so a note is kept for the next ask.
     @ObservationIgnored var fromSendButton = false
 
@@ -41,6 +41,7 @@ final class AgentPause: Identifiable {
     let lane: String
     let label: String
     var note = ""
+    let pictures = AgentNotePictures()
     nonisolated var id: String { lane }
     init(lane: String, label: String) { self.lane = lane; self.label = label }
 }
@@ -60,7 +61,7 @@ final class AgentActivity {
     /// The task picked in the window. Nil = the newest.
     var selectedID: Int?
 
-    @ObservationIgnored private var notes: [String: String] = [:]
+    @ObservationIgnored private var notes: [String: AgentNote] = [:]
     @ObservationIgnored private var laneUses: [String: Int] = [:]
     @ObservationIgnored private var demo: AgentTask?
     /// Final page of each remembered task, as a small JPEG (about 40 KB, at most five).
@@ -141,18 +142,19 @@ final class AgentActivity {
     /// Done. With a note, the task that was stopped ends there and the AI gets the note first.
     func resume(lane: String) {
         guard let p = pauses.removeValue(forKey: lane) else { return }
-        let note = p.note.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !note.isEmpty {
+        let note = AgentNote(text: p.note.trimmingCharacters(in: .whitespacesAndNewlines), pictures: p.pictures.files.map(\.path))
+        let hasNote = note != AgentNote()
+        if hasNote {
             let stopped = tasks.filter { $0.lane == lane && !$0.fromSendButton }
             if stopped.isEmpty { notes[lane] = note }   // nothing running: the next ask gets it
             for t in stopped { t.pendingNote = note }
         }
         savePauses()
-        AppLog.write("agent: you pressed Done on \(p.label) note=\(!note.isEmpty)")
+        AppLog.write("agent: you pressed Done on \(p.label) note=\(hasNote) pictures=\(note.pictures.count)")
     }
 
     /// The note left for this lane, once.
-    func takeNote(lane: String) -> String? { notes.removeValue(forKey: lane) }
+    func takeNote(lane: String) -> AgentNote? { notes.removeValue(forKey: lane) }
 
     private func savePauses() {
         UserDefaults.standard.set(pauses.mapValues(\.label), forKey: Self.savedKey)

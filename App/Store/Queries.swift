@@ -69,7 +69,7 @@ struct SearchHit: Identifiable, Hashable {
 
 /// Which slice of the inbox is showing.
 enum InboxFilter: Hashable {
-    case all, work, personal, archive, lowPriority, mail, network(String), account(Int64), instagram(UUID), webPage(String), youtube, stream, history
+    case all, work, personal, archive, lowPriority, mail, network(String), account(Int64), instagram(UUID), webPage(String), youtube, stream, history, imageStudio
     /// A mail folder like Apple Mail's: DRAFT, SENT, SPAM (Junk), TRASH or ARCHIVE; nil account = all accounts.
     case mailbox(Int64?, String)
 
@@ -77,7 +77,7 @@ enum InboxFilter: Hashable {
         switch self {
         case .all, .work, .personal, .archive, .lowPriority, .mail, .network, .account, .mailbox:
             return true
-        case .instagram, .webPage, .youtube, .stream, .history:
+        case .instagram, .webPage, .youtube, .stream, .history, .imageStudio:
             return false
         }
     }
@@ -181,7 +181,7 @@ extension Database {
                 whereSQL += " AND " + Self.hasLabel(folder)
             }
             if folder == "INBOX" { applyMailCategory = true }
-        case .instagram, .webPage(_), .youtube, .stream, .history: return []
+        case .instagram, .webPage(_), .youtube, .stream, .history, .imageStudio: return []
         }
         if applyMailCategory, let catSQL = MailCategory.sqlCondition(for: mailCategory) {
             whereSQL += " AND (c.kind != 'mail_thread' OR \(catSQL))"
@@ -427,6 +427,139 @@ extension Database {
             MailOTPSource(messageID: r.int(0), sender: r.string(1), subject: r.string(2), body: r.string(3), tsMS: r.int(4))
         }
     }
+
+    func agentMailAccounts() -> [AgentMailAccount] {
+        let sql = """
+        SELECT id, COALESCE(remote_id, ''), COALESCE(display_name, ''), network, COALESCE(state, '')
+        FROM accounts
+        WHERE enabled = 1 AND network IN ('gmail', 'imap')
+        ORDER BY id
+        """
+        return queryLogged("agentMailAccounts", sql) { r in
+            AgentMailAccount(id: r.int(0), email: r.string(1), displayName: r.string(2), network: r.string(3), state: r.string(4))
+        }
+    }
+
+    /// Read-only mail search for Frequency's background agent (`op: "mail"`).
+    /// Excludes SPAM, TRASH, and DRAFT messages, matching `recentMailOTPSources`.
+    /// Note: `query` scans up to 12 KB of synced plain-text `m.body` per token; callers searching large mailboxes
+    /// should pass `account` or `sinceMS` when possible.
+    func agentMailMessages(account: String, query: String, sinceMS: Int64, untilMS: Int64, limit: Int, messageID: Int64, includeBody: Bool = true) -> [AgentMailMessage] {
+        func escapeLike(_ raw: String) -> String {
+            raw.lowercased()
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "%", with: "\\%")
+                .replacingOccurrences(of: "_", with: "\\_")
+        }
+        let msgLabelExclusion = "AND (mm.labels IS NULL OR (mm.labels NOT LIKE '%\"SPAM\"%' AND mm.labels NOT LIKE '%\"TRASH\"%' AND mm.labels NOT LIKE '%\"DRAFT\"%'))"
+        let spamExclusion = hasMailFlags
+            ? "AND (c.mail_flags & \(Self.mailFlagSpamOrTrash)) = 0 \(msgLabelExclusion)"
+            : msgLabelExclusion
+
+        var whereParts = [
+            "a.enabled = 1",
+            "c.kind = 'mail_thread'",
+            "m.kind = 'email'",
+            "m.deleted = 0"
+        ]
+        var args: [Any?] = []
+
+        if messageID > 0 {
+            whereParts.append("m.id = ?")
+            args.append(messageID)
+        } else {
+            let trimmedAccount = account.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedAccount.isEmpty {
+                let pat = "%" + escapeLike(trimmedAccount) + "%"
+                whereParts.append("(LOWER(COALESCE(a.remote_id, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(a.display_name, '')) LIKE ? ESCAPE '\\')")
+                args.append(pat)
+                args.append(pat)
+            }
+            if sinceMS > 0 {
+                whereParts.append("m.ts >= ?")
+                args.append(sinceMS)
+            }
+            if untilMS > 0 {
+                whereParts.append("m.ts <= ?")
+                args.append(untilMS)
+            }
+            let tokens = query.split(whereSeparator: \.isWhitespace).prefix(8)
+            for tok in tokens {
+                let pat = "%" + escapeLike(String(tok)) + "%"
+                whereParts.append("""
+                (LOWER(COALESCE(mm.subject, '')) LIKE ? ESCAPE '\\'
+                 OR LOWER(COALESCE(mm.from_addr, '')) LIKE ? ESCAPE '\\'
+                 OR LOWER(COALESCE(c.title, '')) LIKE ? ESCAPE '\\'
+                 OR LOWER(COALESCE(m.sender_name, '')) LIKE ? ESCAPE '\\'
+                 OR LOWER(SUBSTR(COALESCE(m.body, ''), 1, 12000)) LIKE ? ESCAPE '\\')
+                """)
+                args.append(pat); args.append(pat); args.append(pat); args.append(pat); args.append(pat)
+            }
+        }
+
+        let clampedLimit = min(max(limit, 1), 100)
+        args.append(clampedLimit)
+
+        let bodyExpr = includeBody ? "SUBSTR(COALESCE(m.body, ''), 1, 6001)" : "''"
+        let sql = """
+        SELECT m.id,
+               m.chat_id,
+               a.id,
+               COALESCE(a.remote_id, ''),
+               a.network,
+               COALESCE(NULLIF(mm.from_addr, ''), m.sender_name, ''),
+               COALESCE(NULLIF(mm.subject, ''), c.title, ''),
+               \(bodyExpr),
+               m.ts,
+               m.is_from_me,
+               COALESCE(mm.body_fetched, 0)
+        FROM messages m
+        JOIN chats c ON c.id = m.chat_id
+        JOIN accounts a ON a.id = c.account_id
+        LEFT JOIN mail_meta mm ON mm.message_id = m.id
+        WHERE \(whereParts.joined(separator: " AND "))
+          \(spamExclusion)
+        ORDER BY m.ts DESC, m.id DESC
+        LIMIT ?
+        """
+        return queryLogged("agentMailMessages", sql, args, cache: false) { r in
+            AgentMailMessage(
+                id: r.int(0),
+                chatID: r.int(1),
+                accountID: r.int(2),
+                accountEmail: r.string(3),
+                network: r.string(4),
+                from: r.string(5),
+                subject: r.string(6),
+                body: r.string(7),
+                tsMS: r.int(8),
+                isFromMe: r.bool(9),
+                hasBody: r.bool(10)
+            )
+        }
+    }
+}
+
+struct AgentMailAccount: Sendable, Hashable {
+    let id: Int64
+    let email: String
+    let displayName: String
+    let network: String
+    let state: String
+}
+
+struct AgentMailMessage: Sendable, Hashable {
+    let id: Int64
+    let chatID: Int64
+    let accountID: Int64
+    let accountEmail: String
+    let network: String
+    let from: String
+    let subject: String
+    let body: String
+    let tsMS: Int64
+    let isFromMe: Bool
+    let hasBody: Bool
 }
 
 extension Database {

@@ -3,6 +3,34 @@ import Foundation
 import Observation
 import WebKit
 
+/// Precomputed layout index for `ConversationView` so SwiftUI doesn't rebuild
+/// O(N) quote maps or scan for `lastMine` on every redraw.
+struct ConversationLayoutSnapshot {
+    let lastMineID: Int64?
+    let inListByRemote: [String: MessageRow]
+
+    static let empty = ConversationLayoutSnapshot(lastMineID: nil, inListByRemote: [:])
+
+    static func build(from messages: [MessageRow]) -> ConversationLayoutSnapshot {
+        let lastMine = messages.last(where: \.isFromMe)?.id
+        let hasReplies = messages.contains { m in
+            guard let r = m.replyTo else { return false }
+            return !r.isEmpty
+        }
+        guard hasReplies else {
+            return ConversationLayoutSnapshot(lastMineID: lastMine, inListByRemote: [:])
+        }
+        var map: [String: MessageRow] = [:]
+        map.reserveCapacity(messages.count)
+        for m in messages {
+            if let rid = m.remoteID, !rid.isEmpty {
+                map[rid] = m
+            }
+        }
+        return ConversationLayoutSnapshot(lastMineID: lastMine, inListByRemote: map)
+    }
+}
+
 @MainActor
 @Observable
 final class AppModel {
@@ -25,6 +53,11 @@ final class AppModel {
                 let switchVia = nextTabSwitchVia
                 nextTabSwitchVia = "click"
                 UsageTelemetry.shared.noteTabSwitch(to: filter.telemetryKind, via: switchVia)
+                if chatLimit > 200 {
+                    suppressChatLimitReload = true
+                    chatLimit = 200
+                    suppressChatLimitReload = false
+                }
                 if filter.isChatFilter {
                     reloadChats(clearSelectionIfStill: selectedChatID)
                 } else {
@@ -54,10 +87,14 @@ final class AppModel {
         }
     }
     /// How many chats the list holds (more load as you reach the bottom).
-    var chatLimit = 200 { didSet { if chatLimit != oldValue { reloadChats() } } }
+    var chatLimit = 200 { didSet { if chatLimit != oldValue, !suppressChatLimitReload { reloadChats() } } }
     var selectedChatID: Int64? { didSet { selectionChanged(oldValue) } }
     private var selectedChatFallback: ChatRow?
-    var messages: [MessageRow] = []
+    var messages: [MessageRow] = [] {
+        didSet { messageLayout = ConversationLayoutSnapshot.build(from: messages) }
+    }
+    @ObservationIgnored private(set) var messageLayout = ConversationLayoutSnapshot.empty
+    @ObservationIgnored private var suppressChatLimitReload = false
     var quotedByRemote: [String: MessageRow] = [:]
     var mailInfos: [Int64: MailInfo] = [:]
     var hasOlderMessages = false
@@ -136,6 +173,8 @@ final class AppModel {
     var paletteOpen = false
     /// History is opened as a real tab only when asked for, then stays until it is closed.
     var historyTabOpen = false
+    /// Image Studio as a tab. It has one set of pictures, so it is a tab or a window, never both.
+    var imageStudioTabOpen = false
     /// Which profile's history the History tab shows: the profile of the page you opened it from.
     var historyProfile = BrowserProfile.main
     /// The original YouTube tab. ⌘W (or its ✕) removes it from the bar; ⌘⇧Y brings it back.
@@ -302,7 +341,7 @@ final class AppModel {
         }
         startEngine()
         StudioMode.shared.recordVisit(filter)
-        ImageStudioStore.purgeLegacyStorage()
+        Task.detached(priority: .utility) { ImageStudioStore.purgeLegacyStorage() }
         Notifier.shared.setUp()
         if AppHome.isTestApp(AppHome.bundleID) {
             AppLog.write("test app: empty library. Sign-ins from Frequency are not used.")
@@ -529,8 +568,8 @@ final class AppModel {
             return
         }
         let page = 150
-        // Keep however many older pages the user already scrolled into view.
-        let limit = max(page, messages.first?.chatID == id ? messages.count : page)
+        // Keep older pages scrolled into view, capped so long sessions don't balloon reloads.
+        let limit = min(600, max(page, messages.first?.chatID == id ? messages.count : page))
         let knownMail = chatsByID[id]?.kind == "mail_thread" || selectedChatFallback?.kind == "mail_thread"
         Task { @MainActor [weak self] in
             let result = await db.read { d -> ([MessageRow], [String: MessageRow], [Int64: MailInfo]) in
@@ -600,6 +639,34 @@ final class AppModel {
             }
             for (k, v) in quotes { self.quotedByRemote[k] = v }
             for (k, v) in infos { self.mailInfos[k] = v }
+        }
+    }
+
+    /// Bounds long-session chat and message windows when the app goes idle or under memory pressure.
+    func trimLoadedWindows(includeMessages: Bool = true) {
+        if chatLimit > 200 {
+            suppressChatLimitReload = true
+            chatLimit = 200
+            suppressChatLimitReload = false
+        }
+        if chats.count > 200 {
+            chats = Array(chats.prefix(200))
+        }
+        if includeMessages && messages.count > 200 {
+            let kept = Array(messages.suffix(200))
+            messages = kept
+            hasOlderMessages = true
+            let keptIDs = Set(kept.map(\.id))
+            let keptReplies = Set(kept.compactMap { m -> String? in
+                guard let r = m.replyTo, !r.isEmpty else { return nil }
+                return r
+            })
+            if !quotedByRemote.isEmpty {
+                quotedByRemote = quotedByRemote.filter { keptReplies.contains($0.key) }
+            }
+            if !mailInfos.isEmpty {
+                mailInfos = mailInfos.filter { keptIDs.contains($0.key) }
+            }
         }
     }
 

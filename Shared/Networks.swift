@@ -20,6 +20,7 @@ enum Networks {
         case "web": return "Browser"
         case "youtube": return "YouTube"
         case "history": return "History"
+        case "imagestudio": return "Image Studio"
         default: return n.capitalized
         }
     }
@@ -39,6 +40,7 @@ enum Networks {
         case "web": return "globe"
         case "youtube": return "play.rectangle.fill"
         case "history": return "clock.arrow.circlepath"
+        case "imagestudio": return "sparkles.rectangle.stack"
         default: return "bubble.fill"
         }
     }
@@ -58,6 +60,7 @@ enum Networks {
         case "web": return Color(red: 0.35, green: 0.40, blue: 0.50)
         case "youtube": return Color(red: 0.85, green: 0.10, blue: 0.10)
         case "history": return Color(red: 0.42, green: 0.36, blue: 0.86)
+        case "imagestudio": return Color(red: 0.35, green: 0.34, blue: 0.84)
         default: return .gray
         }
     }

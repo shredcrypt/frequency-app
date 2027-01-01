@@ -41,6 +41,13 @@ struct ImageStudioHistoryItem: Identifiable {
     let image: NSImage?
     let sourceImage: NSImage?
     let cleanedFormat: String
+
+    /// A made-up picture for the test app's checks.
+    static var forCheck: ImageStudioHistoryItem {
+        let picture = NSImage(size: NSSize(width: 320, height: 200), flipped: false) { NSColor.systemTeal.setFill(); $0.fill(); return true }
+        return .init(id: "check", downloadsURL: URL(fileURLWithPath: "/tmp/check.png"), prompt: "Check", model: "bytedance-seed/seedream-4.5",
+                     aspectRatio: "auto", resolution: "1K", cost: nil, createdAt: Date(), image: picture, sourceImage: picture, cleanedFormat: "PNG")
+    }
 }
 
 @MainActor
@@ -92,6 +99,8 @@ final class ImageStudioStore {
     @ObservationIgnored private var imageLoadTask: Task<Void, Never>?
     @ObservationIgnored private var startedAt: Date?
     @ObservationIgnored private var imageLoadGen = 0
+    @ObservationIgnored private var inFlightRefCount = 0
+    nonisolated private static let maxRefFileBytes = 20 * 1024 * 1024
 
     enum ErrorAction: Equatable {
         case openKeySettings
@@ -112,7 +121,7 @@ final class ImageStudioStore {
     private init() {}
 
     /// Removes any legacy copies stored inside Frequency's Application Support folder.
-    static func purgeLegacyStorage() {
+    nonisolated static func purgeLegacyStorage() {
         let legacyDir = AppHome.supportURL(bundleID: AppHome.bundleID).appendingPathComponent("image-studio", isDirectory: true)
         if FileManager.default.fileExists(atPath: legacyDir.path) {
             try? FileManager.default.removeItem(at: legacyDir)
@@ -121,7 +130,7 @@ final class ImageStudioStore {
     }
 
     func windowOpened() {
-        Self.purgeLegacyStorage()
+        Task.detached(priority: .utility) { Self.purgeLegacyStorage() }
         refreshKeyPresence()
         if models.count == ImageStudioModelOption.defaults.count {
             Task { await syncModels() }
@@ -144,6 +153,18 @@ final class ImageStudioStore {
         selectedItemID = nil
         errorMessage = nil
         errorAction = nil
+    }
+
+    /// Caps session history under memory pressure while keeping the selected item.
+    func trimMemory() {
+        guard history.count > 20 else { return }
+        var kept = Array(history.prefix(20))
+        if let sel = selectedItemID,
+           !kept.contains(where: { $0.id == sel }),
+           let selected = history.first(where: { $0.id == sel }) {
+            kept[kept.count - 1] = selected
+        }
+        history = kept
     }
 
     // MARK: - Keychain (single shared FrequencyKeychain item; test app uses test-keys.json)
@@ -209,25 +230,64 @@ final class ImageStudioStore {
 
     func addFileURLs(_ urls: [URL]) {
         let maxRefs = selectedModel.maxRefs
-        for url in urls {
-            guard refs.count < maxRefs else { break }
-            guard let data = try? Data(contentsOf: url), !data.isEmpty else {
-                errorMessage = "Couldn't read \(url.lastPathComponent)."
-                errorAction = nil
-                AppLog.write("image-studio: failed to read dropped file")
-                continue
+        let remaining = max(0, maxRefs - refs.count - inFlightRefCount)
+        guard remaining > 0 else { return }
+        let batch = Array(urls.prefix(remaining))
+        inFlightRefCount += batch.count
+        Task { @MainActor [weak self] in
+            var pending = batch.count
+            defer { self?.inFlightRefCount = max(0, (self?.inFlightRefCount ?? 0) - pending) }
+            for url in batch {
+                guard let self, !Task.isCancelled else { return }
+                let entry = await Task.detached(priority: .userInitiated) { () -> (dataURL: String?, previewCG: CGImage?, label: String, errorText: String?) in
+                    let name = url.lastPathComponent
+                    switch BoundedFileRead.read(url, maxBytes: Self.maxRefFileBytes) {
+                    case .tooLarge:
+                        return (nil, nil, name, "\(name) is too large (max 20 MB).")
+                    case .unreadable:
+                        return (nil, nil, name, "Couldn't read \(name).")
+                    case .ok(let data):
+                        let mime = Self.mimeType(for: url)
+                        let dataURL = "data:\(mime);base64,\(data.base64EncodedString())"
+                        let previewCG = Self.makeDownsampledCGImage(from: data, maxPixel: 320)
+                        return (dataURL, previewCG, name, nil)
+                    }
+                }.value
+                pending -= 1
+                self.inFlightRefCount = max(0, self.inFlightRefCount - 1)
+                guard !Task.isCancelled else { return }
+                if let dataURL = entry.dataURL {
+                    guard self.refs.count < self.selectedModel.maxRefs else { break }
+                    let preview = entry.previewCG.map(Self.previewImage(from:))
+                    self.refs.append(ImageStudioRef(dataURL: dataURL, preview: preview, label: entry.label))
+                } else if let errorText = entry.errorText {
+                    self.errorMessage = errorText
+                    self.errorAction = nil
+                    AppLog.write("image-studio: failed to read dropped file")
+                }
             }
-            let mime = Self.mimeType(for: url)
-            let dataURL = "data:\(mime);base64,\(data.base64EncodedString())"
-            let img = NSImage(data: data)
-            refs.append(ImageStudioRef(dataURL: dataURL, preview: img, label: url.lastPathComponent))
         }
     }
 
     func addImageData(_ data: Data, mime: String = "image/png", label: String = "Image") {
-        guard refs.count < selectedModel.maxRefs else { return }
-        let dataURL = "data:\(mime);base64,\(data.base64EncodedString())"
-        refs.append(ImageStudioRef(dataURL: dataURL, preview: NSImage(data: data), label: label))
+        guard refs.count + inFlightRefCount < selectedModel.maxRefs else { return }
+        guard data.count <= Self.maxRefFileBytes else {
+            errorMessage = "\(label) is too large (max 20 MB)."
+            errorAction = nil
+            return
+        }
+        inFlightRefCount += 1
+        Task { @MainActor [weak self] in
+            defer { self?.inFlightRefCount = max(0, (self?.inFlightRefCount ?? 0) - 1) }
+            let prepared = await Task.detached(priority: .userInitiated) { () -> (dataURL: String, previewCG: CGImage?) in
+                let dataURL = "data:\(mime);base64,\(data.base64EncodedString())"
+                let previewCG = Self.makeDownsampledCGImage(from: data, maxPixel: 320)
+                return (dataURL, previewCG)
+            }.value
+            guard let self, !Task.isCancelled, self.refs.count < self.selectedModel.maxRefs else { return }
+            let preview = prepared.previewCG.map(Self.previewImage(from:))
+            self.refs.append(ImageStudioRef(dataURL: prepared.dataURL, preview: preview, label: label))
+        }
     }
 
     func addImageURLString(_ raw: String) {
@@ -242,11 +302,13 @@ final class ImageStudioStore {
         refs.append(ImageStudioRef(dataURL: trimmed, preview: nil, label: trimmed))
         if let url = URL(string: trimmed) {
             let refID = refs.last?.id
-            Task {
-                if let (data, _) = try? await URLSession.shared.data(from: url), let img = NSImage(data: data) {
-                    if let idx = self.refs.firstIndex(where: { $0.id == refID }) {
-                        self.refs[idx] = ImageStudioRef(dataURL: trimmed, preview: img, label: trimmed)
-                    }
+            Task { @MainActor [weak self] in
+                if let (data, _) = try? await URLSession.shared.data(from: url) {
+                    let cg = await Task.detached(priority: .utility) {
+                        Self.makeDownsampledCGImage(from: data, maxPixel: 320)
+                    }.value
+                    guard let self, let cg, let idx = self.refs.firstIndex(where: { $0.id == refID }) else { return }
+                    self.refs[idx] = ImageStudioRef(dataURL: trimmed, preview: Self.previewImage(from: cg), label: trimmed)
                 }
             }
         }
@@ -275,18 +337,34 @@ final class ImageStudioStore {
 
     func useCurrentAsSource() {
         guard let item = selectedHistoryItem else { return }
-        if let data = try? Data(contentsOf: item.downloadsURL) {
-            let mime = Self.mimeType(for: item.downloadsURL)
-            refs = [ImageStudioRef(dataURL: "data:\(mime);base64,\(data.base64EncodedString())",
-                                   preview: NSImage(data: data),
-                                   label: "Previous output")]
-        } else if let img = item.image,
-                  let tiff = img.tiffRepresentation,
-                  let rep = NSBitmapImageRep(data: tiff),
-                  let png = rep.representation(using: .png, properties: [:]) {
-            refs = [ImageStudioRef(dataURL: "data:image/png;base64,\(png.base64EncodedString())",
-                                   preview: img,
-                                   label: "Previous output")]
+        let itemID = item.id
+        let beforeRefIDs = refs.map(\.id)
+        let fileURL = item.downloadsURL
+        Task { @MainActor [weak self] in
+            var prepared = await Task.detached(priority: .userInitiated) { () -> (dataURL: String, previewCG: CGImage?)? in
+                guard !Task.isCancelled else { return nil }
+                if case .ok(let data) = BoundedFileRead.read(fileURL, maxBytes: Self.maxRefFileBytes) {
+                    let mime = Self.mimeType(for: fileURL)
+                    let previewCG = Self.makeDownsampledCGImage(from: data, maxPixel: 320)
+                    return ("data:\(mime);base64,\(data.base64EncodedString())", previewCG)
+                }
+                return nil
+            }.value
+            guard let self, !Task.isCancelled,
+                  self.selectedItemID == itemID,
+                  self.refs.map(\.id) == beforeRefIDs else { return }
+            if prepared == nil, let fallbackCG = self.selectedHistoryItem?.image?.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                prepared = await Task.detached(priority: .userInitiated) { () -> (dataURL: String, previewCG: CGImage?)? in
+                    guard !Task.isCancelled, let png = Self.encodePNG(from: fallbackCG), png.count <= Self.maxRefFileBytes else { return nil }
+                    let previewCG = max(fallbackCG.width, fallbackCG.height) <= 320 ? fallbackCG : Self.makeDownsampledCGImage(from: png, maxPixel: 320)
+                    return ("data:image/png;base64,\(png.base64EncodedString())", previewCG)
+                }.value
+            }
+            guard !Task.isCancelled, let prepared,
+                  self.selectedItemID == itemID,
+                  self.refs.map(\.id) == beforeRefIDs else { return }
+            let preview = prepared.previewCG.map(Self.previewImage(from:))
+            self.refs = [ImageStudioRef(dataURL: prepared.dataURL, preview: preview, label: "Previous output")]
         }
     }
 
@@ -598,7 +676,7 @@ final class ImageStudioStore {
     }
 
     func thumbnail(for item: ImageStudioHistoryItem) -> NSImage? {
-        item.image ?? NSImage(contentsOf: item.downloadsURL)
+        item.image
     }
 
     func fileURL(for item: ImageStudioHistoryItem) -> URL {
@@ -634,7 +712,34 @@ final class ImageStudioStore {
         timer = nil
     }
 
-    private static func mimeType(for url: URL) -> String {
+    private static func previewImage(from cg: CGImage) -> NSImage {
+        NSImage(cgImage: cg, size: NSSize(width: CGFloat(cg.width) / 2.0, height: CGFloat(cg.height) / 2.0))
+    }
+
+    nonisolated private static func makeDownsampledCGImage(from data: Data, maxPixel: Int) -> CGImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return nil
+        }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary)
+    }
+
+    nonisolated private static func encodePNG(from cg: CGImage) -> Data? {
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out as CFMutableData, UTType.png.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, cg, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
+    }
+
+    nonisolated private static func mimeType(for url: URL) -> String {
         switch url.pathExtension.lowercased() {
         case "jpg", "jpeg": return "image/jpeg"
         case "webp": return "image/webp"

@@ -734,18 +734,23 @@ final class YouTubeBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
         audioPlaying = false
         v.stopLoading()
         v.setAllMediaPlaybackSuspended(true)
-        v.configuration.userContentController.removeScriptMessageHandler(
+        let ucc = v.configuration.userContentController
+        ucc.removeScriptMessageHandler(
             forName: BrowserFormRelay.name, contentWorld: BrowserFormRelay.world
         )
-        v.configuration.userContentController.removeScriptMessageHandler(
+        ucc.removeScriptMessageHandler(
             forName: Self.historyHandler, contentWorld: .page
         )
-        v.configuration.userContentController.removeScriptMessageHandler(
+        ucc.removeScriptMessageHandler(
             forName: YouTubeQueue.handler, contentWorld: .page
         )
-        v.configuration.userContentController.removeScriptMessageHandler(
+        ucc.removeScriptMessageHandler(
             forName: BrowserOpenTabRelay.name
         )
+        ucc.removeAllUserScripts()
+        ucc.removeAllContentRuleLists()
+        v.navigationDelegate = nil
+        v.uiDelegate = nil
         v.removeFromSuperview()
         view = nil
         if !keepAddress { address = "" }

@@ -723,6 +723,10 @@ struct StudioToolbarUtilities: View {
                 CleanWindow.show()
                 UsageTelemetry.shared.noteAction("toolbar_action", detail: "clean", extra: ["via": "toolbar"])
             }
+            StudioToolButton(symbol: "sparkles.rectangle.stack", help: "Image Studio (make or edit a picture)") {
+                ImageStudioWindow.show()
+                UsageTelemetry.shared.noteAction("toolbar_action", detail: "image_studio", extra: ["via": "toolbar"])
+            }
             StudioToolButton(symbol: "memorychip", help: "See how much memory each tab is using") {
                 showMemory.toggle()
                 if showMemory { UsageTelemetry.shared.noteAction("toolbar_action", detail: "memory_open", extra: ["via": "toolbar"]) }
@@ -820,6 +824,7 @@ enum StudioSplitTargets {
         case .youtube: return "YouTube"
         case .stream: return "Stream"
         case .history: return "History"
+        case .imageStudio: return "Image Studio"
         case .webPage: return "Page"
         case .instagram: return "Profile"
         }
@@ -837,6 +842,7 @@ enum StudioSplitTargets {
         case .youtube: return "play.rectangle"
         case .stream: return "film.stack"
         case .history: return "clock"
+        case .imageStudio: return "sparkles.rectangle.stack"
         case .instagram: return "camera"
         case .network(let n): return Networks.symbol(n)
         }
@@ -907,7 +913,10 @@ struct StudioSplitWorkspace: View {
     }
 
     private func dropStaleSplit() {
-        guard secondary == model.filter || !isAlive(secondary) else { return }
+        // Ask for the side as it is now: during a swap this view can still hold the old one, and
+        // judging by that closed Split View right after the arrows were clicked.
+        guard let current = StudioMode.shared.splitFilter,
+              current == model.filter || !isAlive(current) else { return }
         AppLog.write("studio: split side was unavailable, leaving split view")
         StudioMode.shared.closeSplit()
     }
@@ -917,6 +926,7 @@ struct StudioSplitWorkspace: View {
         case .webPage(let id): return BrowserModel.shared.tabs.contains { $0.id == id }
         case .youtube: return model.youtubeTabOpen
         case .history: return model.historyTabOpen
+        case .imageStudio: return model.imageStudioTabOpen
         case .instagram(let id): return InstagramProfiles.shared.profiles.contains { $0.id == id }
         default: return true
         }

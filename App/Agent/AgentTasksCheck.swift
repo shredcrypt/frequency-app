@@ -56,13 +56,16 @@ enum AgentTasksCheck {
         for lane in activity.pauses.keys { activity.resume(lane: lane) }
 
         // One part alone, each about a minute.
-        let parts = ["--only-typing", "--only-waiting", "--only-moving", "--only-switches", "--only-tasks"].filter { CommandLine.arguments.contains($0) }
+        let parts = ["--only-typing", "--only-waiting", "--only-moving", "--only-switches", "--only-human", "--only-gentle", "--only-note", "--only-tasks"].filter { CommandLine.arguments.contains($0) }
         // Each is a part of its own, so they can run at the same time (each in a home folder of its own).
         if !parts.isEmpty, !parts.contains("--only-tasks") {
             if parts.contains("--only-typing") { await clicksAndTyping(script, check) }
             if parts.contains("--only-waiting") { await waiting(script, check) }
             if parts.contains("--only-moving") { await moving(script, check) }
             if parts.contains("--only-switches") { await switches(script, check, out) }
+            if parts.contains("--only-human") { await humanChecks(script, check, out) }
+            if parts.contains("--only-gentle") { await gentleLoads(script, check, out) }
+            if parts.contains("--only-note") { await notePictures(script, check, out) }
             AppLog.write("check agent-tasks: finished failures=\(failures)")
             try? await Task.sleep(for: .seconds(1))
             NSApp.terminate(nil)
@@ -157,11 +160,302 @@ enum AgentTasksCheck {
             await waiting(script, check)
             await moving(script, check)
             await switches(script, check, out)
+            await humanChecks(script, check, out)
+            await gentleLoads(script, check, out)
+            await notePictures(script, check, out)
         }
 
         AppLog.write("check agent-tasks: finished failures=\(failures)")
         try? await Task.sleep(for: .seconds(1))
         NSApp.terminate(nil)
+    }
+
+    /// 11. A made-up "Just a moment..." page on a normal site: it asks by itself, goes on by itself once passed, and is
+    /// never handed back as the page that was asked for. Alone with `--only-human` (about a minute).
+    private static func humanChecks(_ script: String, _ check: (String, Bool, String) -> Void, _ out: URL) async {
+        let activity = AgentActivity.shared
+        AgentPage.checkHTML = "<title>Just a moment...</title><body><h1>www.example.com</h1><p>Performing security verification</p></body>"
+        defer { AgentPage.checkHTML = nil }
+        func read(_ more: [String] = []) -> (Process, () async -> [String: Any]) {
+            ask(script, ["read", "--site", "web", "--url", "https://example.com/"] + more)
+        }
+        func waitForHandoff() async -> AgentHandoff? {
+            for _ in 0..<500 { if let h = activity.handoff { return h }; try? await Task.sleep(for: .milliseconds(50)) }
+            return nil
+        }
+        // Passed: only the page changes, nobody presses Done.
+        let from = Date()
+        let passing = read()
+        let first = await waitForHandoff()
+        check("check_page_asks_by_itself", first != nil && first?.tabID == nil, "after \(Int(Date().timeIntervalSince(from))) s: \(first?.message ?? "never")")
+        try? await Task.sleep(for: .seconds(3))
+        check("check_page_keeps_waiting", activity.handoff === first && first != nil, "")
+        if let w = NSApp.windows.first(where: { $0.identifier?.rawValue == "agent-task" }), let v = w.contentView,
+           let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
+            v.cacheDisplay(in: v.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: out.appendingPathComponent("human-check.png"))
+        }
+        _ = try? await activity.shown?.page?.web?.evaluateJavaScript("document.title = 'Real'; document.body.innerHTML = '<p>The real page</p>'; 1")
+        let a = await passing.1()
+        check("goes_on_by_itself_when_passed", a["ok"] as? Bool == true && a["handedOff"] as? Bool == true && a["text"] as? String == "The real page", "\(a["text"] ?? a["error"] ?? "none")")
+        // Done although the check is still there, then nobody there at all.
+        let early = read()
+        (await waitForHandoff())?.finish(.done)
+        let b = await early.1()
+        check("done_too_early_is_not_read", b["ok"] as? Bool == false && b["stillBlocked"] != nil, "\(b["error"] ?? "none")")
+        let late = await read(["--wait", "10"]).1()
+        check("nobody_there_is_not_read", late["ok"] as? Bool == false && late["stillBlocked"] != nil && (late["error"] as? String ?? "").contains("in time"), "\(late["error"] ?? "none")")
+        // It comes up in the middle: the step that failed isn't blamed on the page.
+        AgentPage.checkHTML = "<title>Fine</title><body><p>Hello</p><script>setTimeout(() => { document.title = 'Just a moment...'; document.body.innerHTML = '<p>Performing security verification</p>' }, 2500)</script></body>"
+        let middle = read(["--click", "wait:never there", "--step-wait", "6"])
+        (await waitForHandoff())?.finish(.closed)
+        let c = await middle.1()
+        check("check_in_the_middle_asks_too", c["ok"] as? Bool == false && c["stillBlocked"] != nil && (c["error"] as? String ?? "").contains("closed"), "\(c["error"] ?? "none")")
+        // A normal page isn't held up.
+        AgentPage.checkHTML = "<title>Fine</title><body><p>Hello</p></body>"
+        let quick = Date()
+        let d = await read().1()
+        check("normal_page_is_not_held_up", d["ok"] as? Bool == true && d["handedOff"] == nil && Date().timeIntervalSince(quick) < 8, "\(Int(Date().timeIntervalSince(quick))) s")
+    }
+
+    /// 13. A screenshot pasted with ⌘V into the note box of "Your turn", the bar above a tab and Pause reaches the AI.
+    /// Uses a clipboard of its own; yours is never read or changed. Alone with `--only-note` (under a minute).
+    private static func notePictures(_ script: String, _ check: (String, Bool, String) -> Void, _ out: URL) async {
+        let activity = AgentActivity.shared
+        let pb = NSPasteboard(name: NSPasteboard.Name("local.frequency.testapp.note-check"))
+        defer { pb.clearContents(); pb.releaseGlobally(); AgentPage.checkHTML = nil }
+        let bitmap = NSImage(size: NSSize(width: 400, height: 300), flipped: false) { rect in
+            NSColor.systemTeal.setFill(); rect.fill(); return true
+        }
+        let tiff = bitmap.tiffRepresentation ?? Data()
+        let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:]) ?? Data()
+        func screenshot() { pb.clearContents(); pb.setData(png, forType: .png); pb.setData(tiff, forType: .tiff) }
+        func field(_ view: NSView?) -> NSTextField? {
+            guard let view else { return nil }
+            if let f = view as? NSTextField, f.isEditable { return f }
+            for s in view.subviews { if let f = field(s) { return f } }
+            return nil
+        }
+        /// Puts the keyboard in the window's note box, like a click there.
+        func type(in window: NSWindow?) async -> Bool {
+            guard let window, let box = field(window.contentView), window.makeFirstResponder(box) else { return false }
+            try? await Task.sleep(for: .milliseconds(400))
+            return (window.firstResponder as? NSTextView)?.isFieldEditor == true
+        }
+        func save(_ window: NSWindow?, _ name: String) {
+            guard let v = window?.contentView, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return }
+            v.cacheDisplay(in: v.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: out.appendingPathComponent(name))
+        }
+        func host(_ view: some View, _ size: CGSize) -> NSWindow {
+            let w = NSWindow(contentRect: NSRect(origin: NSPoint(x: -40_000, y: -40_000), size: size), styleMask: [.titled], backing: .buffered, defer: false)
+            w.isReleasedWhenClosed = false
+            w.contentView = NSHostingView(rootView: view.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading))
+            w.alphaValue = 0   // macOS can move a window with a title bar back onto the display
+            w.ignoresMouseEvents = true
+            w.setFrameOrigin(NSPoint(x: -40_000, y: -40_000))
+            w.orderFront(nil)
+            return w
+        }
+        func isPNG(_ reply: [String: Any], _ count: Int) -> Bool {
+            let paths = reply["userPictures"] as? [String] ?? []
+            return paths.count == count && paths.allSatisfy { (FileManager.default.contents(atPath: $0) ?? Data()).starts(with: [0x89, 0x50, 0x4E, 0x47]) }
+        }
+
+        // The "Your turn" window.
+        AgentPage.checkHTML = "<title>Fine</title><body><p>Hello</p></body>"
+        let asked = ask(script, ["handoff", "--site", "web", "--url", "https://example.com/", "--message", "Send a screenshot back.", "--wait", "60"])
+        for _ in 0..<500 where activity.handoff == nil { try? await Task.sleep(for: .milliseconds(50)) }
+        try? await Task.sleep(for: .seconds(1))
+        let turn = NSApp.windows.first { $0.identifier?.rawValue == "agent-task" }
+        let note = activity.handoff
+        let typing = await type(in: turn)
+        screenshot()
+        // The folder for pasted pictures is shared with every copy of Frequency: only what this paste adds counts.
+        func copies() -> Set<String> { Set((try? FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.appendingPathComponent("FrequencyPastes").path)) ?? []) }
+        let before = copies()
+        let taken = ComposerPaste.handle(window: turn, pasteboard: pb)
+        let left = copies().subtracting(before)
+        check("no_second_copy_is_left", left.isEmpty, "left=\(left.count)")
+        check("screenshot_goes_into_your_turn", typing && taken && note?.pictures.files.count == 1, "typing=\(typing) taken=\(taken) pictures=\(note?.pictures.files.count ?? -1)")
+        pb.clearContents(); pb.setData(tiff, forType: .tiff)
+        ComposerPaste.handle(window: turn, pasteboard: pb)
+        try? await Task.sleep(for: .milliseconds(500))
+        save(turn, "note-your-turn.png")
+        let second = note?.pictures.files.last
+        if let second { note?.pictures.remove(second) }
+        check("picture_can_be_taken_out", note?.pictures.files.count == 1 && second.map { !FileManager.default.fileExists(atPath: $0.path) } == true, "")
+        // A file that isn't a picture is refused with a reason, and the file itself is left alone.
+        let words = out.appendingPathComponent("note-check.txt")
+        try? "hello".write(to: words, atomically: true, encoding: .utf8)
+        pb.clearContents(); pb.writeObjects([words as NSURL])
+        ComposerPaste.handle(window: turn, pasteboard: pb)
+        try? await Task.sleep(for: .milliseconds(300))
+        save(turn, "note-refused.png")
+        check("other_files_are_refused_with_a_reason", note?.pictures.files.count == 1 && note?.pictures.problem != nil && FileManager.default.fileExists(atPath: words.path), note?.pictures.problem ?? "no reason")
+        try? FileManager.default.removeItem(at: words)
+        pb.clearContents(); pb.setString("just words", forType: .string)
+        check("words_still_paste_as_words", !ComposerPaste.handle(window: turn, pasteboard: pb), "")
+        // Keyboard not in the note box (you are on the page): not the note's paste.
+        turn?.makeFirstResponder(nil)
+        try? await Task.sleep(for: .milliseconds(400))
+        screenshot()
+        check("paste_elsewhere_is_left_alone", !ComposerPaste.handle(window: turn, pasteboard: pb) && note?.pictures.files.count == 1, "")
+        note?.finish(.done)
+        let a = await asked.1()
+        check("your_turn_picture_reaches_the_ai", a["ok"] as? Bool == true && a["userNote"] as? String == "" && isPNG(a, 1), "\(a["userPictures"] ?? a["error"] ?? "none")")
+
+        // The bar above a tab.
+        let fromTab = AgentHandoff(message: "Finish this, then press Done.")
+        let bar = host(AgentHandoffBar(handoff: fromTab), CGSize(width: 700, height: 190))
+        try? await Task.sleep(for: .milliseconds(600))
+        let barTyping = await type(in: bar)
+        screenshot()
+        let barTaken = ComposerPaste.handle(window: bar, pasteboard: pb)
+        try? await Task.sleep(for: .milliseconds(400))
+        save(bar, "note-tab-bar.png")
+        check("screenshot_goes_into_the_tab_bar", barTyping && barTaken && fromTab.pictures.files.count == 1, "typing=\(barTyping) taken=\(barTaken)")
+        for f in fromTab.pictures.files { fromTab.pictures.remove(f) }
+        bar.contentView = nil; bar.close()
+
+        // Pause, with a picture and no words: it counts as a note.
+        activity.pause(lane: "profile4", label: "Profile 4")
+        let pauseWindow = host(AgentPauseBar(lane: "profile4", label: "Profile 4").padding(), CGSize(width: 620, height: 190))
+        try? await Task.sleep(for: .milliseconds(600))
+        let pauseTyping = await type(in: pauseWindow)
+        screenshot()
+        let pauseTaken = ComposerPaste.handle(window: pauseWindow, pasteboard: pb)
+        try? await Task.sleep(for: .milliseconds(400))
+        save(pauseWindow, "note-pause.png")
+        pauseWindow.contentView = nil; pauseWindow.close()
+        activity.resume(lane: "profile4")
+        let b = await ask(script, ["read", "--site", "profile4", "--url", "https://example.com/"]).1()
+        check("pause_picture_reaches_the_ai", pauseTyping && pauseTaken && b["interrupted"] as? Bool == true && isPNG(b, 1) && (b["error"] as? String ?? "").contains("userPictures"), "typing=\(pauseTyping) taken=\(pauseTaken) \(b["userPictures"] ?? b["error"] ?? "none")")
+        for path in (a["userPictures"] as? [String] ?? []) + (b["userPictures"] as? [String] ?? []) { try? FileManager.default.removeItem(atPath: path) }
+    }
+
+    /// 12. Loading gently (QuietLoad): on the low-power cores only while the page loads, back at full speed before anything
+    /// reads or presses it, and at once when you look at it or it closes. Alone with `--only-gentle` (about a minute).
+    private static func gentleLoads(_ script: String, _ check: (String, Bool, String) -> Void, _ out: URL) async {
+        let activity = AgentActivity.shared
+        defer { AgentPage.checkHTML = nil; QuietLoad.checkForced = nil }
+        /// How urgent macOS thinks the page's process is: 4 on the low-power cores, much more otherwise.
+        func priority(_ pid: pid_t) -> Int {
+            var info = proc_taskinfo()
+            return proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, Int32(MemoryLayout<proc_taskinfo>.size)) > 0 ? Int(info.pti_priority) : -1
+        }
+        // Works hard after it says it finished loading, and only then shows its text, like YouTube does.
+        // (No timers: WebKit holds those back on a page nobody sees.)
+        func heavy(_ rounds: Int) -> String { "<title>Heavy</title><body><p>empty</p><script>const work = ms => { const t = performance.now(); let x = 0; while (performance.now() - t < ms) x += Math.sqrt(x + 1); }; let n = 0; const next = new MessageChannel(); next.port1.onmessage = () => { work(150); if (++n < \(rounds)) next.port2.postMessage(0); else document.body.innerHTML = '<button id=b onclick=\"if (event.isTrusted) this.textContent = 1\">All there</button>'; }; onload = () => next.port2.postMessage(0)</script></body>" }
+        func read(_ more: [String] = [], site: String = "web") -> (Process, () async -> [String: Any]) {
+            ask(script, ["read", "--site", site, "--url", "https://example.com/"] + more)
+        }
+        /// The page's process and its lowest priority while loading, watched until `stop` says so.
+        func watch(_ stop: (AgentPage, pid_t, Int) -> Bool) async -> (page: AgentPage?, pid: pid_t, lowest: Int) {
+            var lowest = 99, pid: pid_t = 0
+            for _ in 0..<600 {
+                if let page = activity.tasks.compactMap(\.page).first, let p = QuietLoad.process(of: page.web) {
+                    pid = p
+                    let now = priority(p)
+                    if now > 0 { lowest = min(lowest, now) }
+                    if stop(page, p, now) { return (page, p, lowest) }
+                }
+                try? await Task.sleep(for: .milliseconds(25))
+            }
+            return (nil, pid, lowest)
+        }
+        AgentPage.checkHTML = heavy(12)
+
+        QuietLoad.checkForced = true
+        let one = read(["--click", "#b", "--click", "until:document.body.innerText == '1'", "--click", "js:(() => { const t = performance.now(); while (performance.now() - t < 1500); return 1 })()"])
+        let low = await watch { page, _, now in page.quiet != nil && now == 4 }
+        check("loads_on_the_low_power_cores", low.page != nil, "priority=\(low.lowest)")
+        let back = await watch { page, _, now in page.quiet == nil && now > 4 }
+        check("full_speed_before_it_is_used", back.page != nil, "priority=\(back.page.map { _ in priority(back.pid) } ?? -1)")
+        let a = await one.1()
+        check("click_after_a_gentle_load_counts", a["ok"] as? Bool == true && a["text"] as? String == "1", "\(a["text"] ?? a["error"] ?? "none")")
+        let plain = await read().1()
+        check("nothing_is_missing_from_the_page", plain["text"] as? String == "All there", "\(plain["text"] ?? plain["error"] ?? "none")")
+
+        // Looking at it: full speed at once.
+        let seen = read()
+        let hidden = await watch { page, _, now in page.quiet != nil && now == 4 }
+        let viewer = AgentViewerView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
+        hidden.page?.attach(to: viewer)
+        try? await Task.sleep(for: .milliseconds(150))
+        check("full_speed_when_you_look_at_it", hidden.page != nil && hidden.page?.quiet == nil && priority(hidden.pid) > 4, "priority=\(priority(hidden.pid))")
+        hidden.page?.detach(from: viewer)
+        let b = await seen.1()
+        check("looking_does_not_change_the_answer", b["text"] as? String == "All there", "\(b["text"] ?? b["error"] ?? "none")")
+
+        // The same for the small pictures: the toolbar's preview and the task card.
+        AgentPage.checkHTML = heavy(30)
+        for (name, view) in [("preview", AnyView(AgentPreviewCard())), ("card", AnyView(AgentTasksCard(close: {})))] {
+            let small = read()
+            let slowly = await watch { page, _, now in page.quiet != nil && now == 4 }
+            picture(view, CGSize(width: 430, height: 460), out.appendingPathComponent("gentle-\(name).png"), wait: 2)
+            let from = Date()
+            let quick = await watch { page, _, now in page.quiet == nil && now > 4 }
+            let took = Date().timeIntervalSince(from)
+            let s = await small.1()
+            check("full_speed_when_you_see_its_\(name)", slowly.page != nil && quick.page != nil && took < 2 && s["text"] as? String == "All there", String(format: "%.1f s ", took) + "\(s["text"] ?? s["error"] ?? "none")")
+        }
+
+        // Still drawing when the 8 seconds are up: full speed then, but it is still waited for.
+        AgentPage.checkHTML = heavy(62)
+        let long = read()
+        let slow = await watch { page, _, now in page.quiet != nil && now == 4 }
+        let from = Date()
+        let lifted = await watch { page, _, now in now > 4 }
+        let after8 = Date().timeIntervalSince(from)
+        check("full_speed_after_8_seconds", slow.page != nil && lifted.page != nil && after8 > 6 && after8 < 9.5, String(format: "%.1f s", after8))
+        let c = await long.1()
+        check("still_waits_for_a_page_that_draws_longer", c["text"] as? String == "All there", "\(c["text"] ?? c["error"] ?? "none")")
+        AgentPage.checkHTML = heavy(12)
+
+        // On a busy Mac (a build, a render) the slow page hardly gets a turn and uses next to no processor time. That is not
+        // "finished": its answer must be whole too. The helpers stop by themselves after 15 s, whatever happens here.
+        let starved = read()
+        let started = await watch { page, _, now in page.quiet != nil && now == 4 }
+        let crowd = (0..<14).compactMap { _ -> Process? in
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+            p.arguments = ["-e", "alarm 15; 1 while 1"]
+            return (try? p.run()) == nil ? nil : p
+        }
+        let e = await starved.1()
+        crowd.forEach { $0.terminate() }
+        check("a_page_without_a_turn_is_waited_for", started.page != nil && crowd.count == 14 && e["text"] as? String == "All there", "\(e["text"] ?? e["error"] ?? "none")")
+
+        // Closed in the middle: macOS may keep that process for another page, so it must not stay slow.
+        let closing = read()
+        let gone = await watch { page, _, now in page.quiet != nil && now == 4 }
+        gone.page?.close()
+        try? await Task.sleep(for: .milliseconds(100))
+        let after = priority(gone.pid)
+        check("closed_page_is_not_left_slow", gone.page != nil && gone.page?.quiet == nil && after != 4, "priority=\(after)")
+        closing.0.terminate()
+        for task in activity.tasks { task.page?.close() }
+        for _ in 0..<200 where !activity.tasks.isEmpty { try? await Task.sleep(for: .milliseconds(100)) }
+
+        // Never gently: a page you are asked to finish yourself, and everything when speed is what counts.
+        let yours = ask(script, ["handoff", "--site", "web", "--url", "https://example.com/", "--message", "check", "--wait", "20"])
+        let asked = await watch { _, _, _ in activity.handoff != nil }
+        check("your_turn_page_loads_at_full_speed", asked.page != nil && asked.lowest > 4, "priority=\(asked.lowest)")
+        activity.handoff?.finish(.done)
+        _ = await yours.1()
+        QuietLoad.checkForced = false
+        let fast = read(["--click", "wait:All there"])
+        let quick = await watch { page, _, _ in page.web?.isLoading == false && page.web?.url != nil }
+        check("charger_loads_at_full_speed", quick.page != nil && quick.lowest > 4, "priority=\(quick.lowest)")
+        _ = await fast.1()
+
+        QuietLoad.checkForced = nil
+        AgentPage.checkHTML = "<title>Fine</title><body><p>Hello</p></body>"
+        let score = EnergyScore.now(AppHome.bundleID)
+        check("macos_tells_the_energy_score", score != nil, "score=\(score.map { "\(Int($0))" } ?? "none")")
+        let normal = await read().1()
+        check("normal_ask_still_answers", normal["text"] as? String == "Hello", "\(normal["text"] ?? normal["error"] ?? "none")")
     }
 
     /// 8. A wait that can't come true ends soon and says what the page shows; a real wait still works.

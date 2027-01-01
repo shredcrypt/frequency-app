@@ -24,8 +24,9 @@ struct AgentPauseBar: View {
                     Text("\(label) is paused. The AI does nothing here until you press Done.")
                         .font(.system(size: 12.5, weight: .medium))
                         .fixedSize(horizontal: false, vertical: true)
+                    AgentNotePictureRow(pictures: pause.pictures)
                     HStack(alignment: .bottom, spacing: 8) {
-                        TextField("Note for the AI (optional)", text: $pause.note, axis: .vertical)
+                        AgentNoteField(text: $pause.note, pictures: pause.pictures, axis: .vertical)
                             .lineLimit(1...5)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12))
@@ -173,6 +174,7 @@ private struct AgentThumbnail: View {
         .contentShape(Rectangle())
         .task {
             while !Task.isCancelled {
+                task.page?.someoneIsLooking()
                 if let shot = await task.page?.snapshotImage(width: 320) { image = shot }
                 try? await Task.sleep(for: .seconds(2))
             }

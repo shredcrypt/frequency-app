@@ -149,9 +149,9 @@ final class WebBrowser: NSObject, WKNavigationDelegate, WKUIDelegate {
     private func failed(_ e: Error) {
         let ns = e as NSError
         if ns.code == NSURLErrorCancelled { return }
-        let host = URL(string: address)?.host ?? ""
-        if ["localhost", "127.0.0.1", "0.0.0.0"].contains(host), ns.code == NSURLErrorCannotConnectToHost {
-            failure = "Nothing is running at \(address). Start your dev server (e.g. npm run dev), then press Reload."
+        if let failing = BrowserModel.failingURL(in: ns) ?? URL(string: address),
+           BrowserSitePolicy.isThisMac(failing.host ?? ""), ns.code == NSURLErrorCannotConnectToHost {
+            failure = BrowserSitePolicy.nothingRunning(at: failing)
         } else {
             failure = e.localizedDescription
         }
@@ -218,7 +218,11 @@ struct WebPane: View {
                     VStack(spacing: 10) {
                         Image(systemName: "exclamationmark.triangle").font(.app(30)).foregroundStyle(.orange)
                         Text(f).multilineTextAlignment(.center).frame(maxWidth: 420)
-                        Button("Reload") { web.reload() }.buttonStyle(.borderedProminent)
+                        if f == BrowserSitePolicy.signInEnded {
+                            Button("Home") { web.go(web.home) }.buttonStyle(.borderedProminent)
+                        } else {
+                            Button("Reload") { web.reload() }.buttonStyle(.borderedProminent)
+                        }
                     }
                     .padding(24).frame(maxWidth: .infinity, maxHeight: .infinity).background(.background)
                 }

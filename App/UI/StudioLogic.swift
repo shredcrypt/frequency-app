@@ -38,6 +38,8 @@ enum StudioSpace: String, CaseIterable, Identifiable {
 
     static func matchesTab(space: StudioSpace, network: String, host: String?, isProfile2: Bool,
                            isProfile3: Bool = false, isProfile4: Bool = false) -> Bool {
+        // Image Studio is a tool, not an account: it opens from anywhere, so it shows in every space.
+        if network == "imagestudio" { return true }
         let lowerHost = host?.lowercased()
         // A profile's tabs never mix into Creator or another profile.
         if isProfile4 { return space == .all || space == .web || space == .profile4 }
@@ -149,7 +151,7 @@ enum StudioSplitLogic {
 
     /// True for chat/messaging/mail filters (preferred on the left side of Split View).
     static func isChatPreferred(filterKey: String) -> Bool {
-        if filterKey.hasPrefix("web:") || filterKey == "youtube" || filterKey == "stream" || filterKey == "history" {
+        if filterKey.hasPrefix("web:") || filterKey == "youtube" || filterKey == "stream" || filterKey == "history" || filterKey == "imagestudio" {
             return false
         }
         return true

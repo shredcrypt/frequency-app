@@ -154,6 +154,7 @@ final class StudioMode {
         case .instagram(let id): return InstagramProfiles.shared.profiles.contains { $0.id == id }
         case .youtube: return AppModel.shared.youtubeTabOpen
         case .history: return AppModel.shared.historyTabOpen
+        case .imageStudio: return AppModel.shared.imageStudioTabOpen
         default: return true
         }
     }
@@ -338,6 +339,7 @@ final class StudioMode {
         case .youtube: return "youtube"
         case .stream: return "stream"
         case .history: return "history"
+        case .imageStudio: return "imagestudio"
         case .mailbox(let id, let f): return "mailbox:\(id.map(String.init) ?? "all"):\(f)"
         }
     }
@@ -353,6 +355,7 @@ final class StudioMode {
         case "youtube": return .youtube
         case "stream": return .stream
         case "history": return .history
+        case "imagestudio": return .imageStudio
         default:
             if key.hasPrefix("net:") { return .network(String(key.dropFirst(4))) }
             if key.hasPrefix("acct:"), let id = Int64(key.dropFirst(5)) { return .account(id) }
@@ -393,6 +396,7 @@ extension InboxFilter {
         case .youtube: return "youtube"
         case .stream: return "stream"
         case .history: return "history"
+        case .imageStudio: return "imagestudio"
         case .mailbox(_, let folder): return "mailbox:\(folder)"
         }
     }

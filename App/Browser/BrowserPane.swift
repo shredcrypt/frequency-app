@@ -114,11 +114,41 @@ struct BrowserPane: View {
                 }
                 if let failure = model.failure(for: tabID) {
                     card(symbol: "exclamationmark.triangle", text: failure) {
-                        Button("Reload") { model.reload(tabID) }.buttonStyle(.borderedProminent)
+                        // Loading a finished sign-in again can never work.
+                        if failure == BrowserSitePolicy.signInEnded {
+                            Button("Close Tab") { model.close(tabID) }.buttonStyle(.borderedProminent)
+                        } else {
+                            Button("Reload") { model.reload(tabID) }.buttonStyle(.borderedProminent)
+                        }
                     }
                 } else if tab?.unloaded == true, !currentAddress.isEmpty {
-                    card(symbol: "leaf", text: "Memory freed — click to reload") {
-                        Button("Reload") { model.wake(tabID) }.buttonStyle(.borderedProminent)
+                    let _ = TabSnapshotCache.shared.version(for: tabID)
+                    if tab?.privatePage != true, let snap = TabSnapshotCache.shared.image(for: tabID) {
+                        ZStack {
+                            Color.clear
+                                .overlay {
+                                    Image(nsImage: snap)
+                                        .resizable()
+                                        .aspectRatio(contentMode: .fill)
+                                        .opacity(0.55)
+                                }
+                                .clipped()
+                                .contentShape(Rectangle())
+                                .onTapGesture { model.wake(tabID) }
+                            Button { model.wake(tabID) } label: {
+                                Label("Sleeping · Click to wake", systemImage: "leaf")
+                                    .font(.app(12, weight: .medium))
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(.regularMaterial, in: Capsule())
+                                    .overlay(Capsule().stroke(.separator, lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    } else {
+                        card(symbol: "leaf", text: "Memory freed — click to reload") {
+                            Button("Reload") { model.wake(tabID) }.buttonStyle(.borderedProminent)
+                        }
                     }
                 } else {
                     // Notices sit at the top and leave the page usable. A sign-in can have more
@@ -1060,7 +1090,8 @@ struct BrowserPane: View {
     /// After Enter the field shows where the page really went ("youtu.be/x" → the full address).
     private func showTabAddress(fallback: String) {
         let address = tab?.address ?? ""
-        text = address.isEmpty ? fallback : address
+        // The old Image Studio link opened Image Studio itself: this tab went nowhere.
+        text = address.isEmpty ? (BrowserSitePolicy.isOldImageStudioPage(fallback) ? "" : fallback) : address
     }
 
     private func submit() {

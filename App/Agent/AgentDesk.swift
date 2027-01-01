@@ -129,6 +129,7 @@ final class AgentDesk {
             // Asks left over from before a quit must not run now; nobody is waiting for them.
             removeOld(in: requests, olderThan: 120)
             removeOld(in: replies, olderThan: 3600)
+            AgentNotePictures.removeOld()
             // "2" tells the script that several asks may be in flight at once.
             try Data("2".utf8).write(to: folder().appendingPathComponent("ready"), options: .atomic)
             return nil
@@ -195,7 +196,14 @@ final class AgentDesk {
             if let why = AgentRules.current.refusal(job) {
                 answer(["ok": false, "error": why], id: job.id, legacy: legacy)
                 AgentActivity.shared.refused(label: "The AI", host: URL(string: job.url)?.host ?? "", reason: "was stopped by your settings (AI on Websites)")
-                AppLog.write("agent: refused site=\(job.site): switched off in Settings")
+                AppLog.write("agent: refused op=\(job.op) site=\(job.site): switched off in Settings")
+                return
+            }
+            if job.op == "mail" {
+                Task { @MainActor in
+                    let reply = await Self.mailReply(job)
+                    self.answer(reply, id: job.id, legacy: legacy)
+                }
                 return
             }
             switch target(for: job) {
@@ -459,6 +467,155 @@ final class AgentDesk {
         }
         return ["id": id, "ok": true, "op": "accounts", "youAreUsingFrequency": NSApp.isActive,
                 "accounts": rows, "tabs": tabs]
+    }
+
+    /// Read-only search across Frequency's synced email accounts. Never sends, modifies, or switches tabs.
+    private static func mailReply(_ job: AgentJob.Request) async -> [String: Any] {
+        guard let db = AppModel.shared.db else {
+            return ["ok": false, "op": "mail", "error": "Frequency's mail database isn't open yet."]
+        }
+        let account = job.account
+        let query = job.query
+        let sinceMS = job.sinceMS
+        let untilMS = job.untilMS
+        let limit = job.limit
+        let messageID = job.messageID
+        let includeBody = job.includeBody
+        let (accounts, rawMessages) = await db.read { d -> ([AgentMailAccount], [AgentMailMessage]) in
+            let accts = d.agentMailAccounts()
+            let msgs = d.agentMailMessages(
+                account: account,
+                query: query,
+                sinceMS: sinceMS,
+                untilMS: untilMS,
+                limit: limit,
+                messageID: messageID,
+                includeBody: includeBody
+            )
+            return (accts, msgs)
+        }
+
+        var hydrationAttempts = 0
+        let clock = ContinuousClock()
+        let hydrationDeadline = clock.now.advanced(by: .seconds(10))
+        var hydrated = 0
+        var unhydrated = 0
+        var items: [[String: Any]] = []
+        items.reserveCapacity(rawMessages.count)
+        for m in rawMessages {
+            if Task.isCancelled {
+                return ["ok": false, "op": "mail", "error": "Mail search was cancelled."]
+            }
+            var bodyText = m.body
+            var bodyHydrated = m.hasBody
+            let needsBody = includeBody && !m.hasBody
+            if needsBody {
+                let remainingDuration = clock.now.duration(to: hydrationDeadline)
+                let remaining = Double(remainingDuration.components.seconds) + Double(remainingDuration.components.attoseconds) / 1e18
+                if hydrationAttempts < 8 && remaining > 0.05 {
+                    hydrationAttempts += 1
+                    let msgID = m.id
+                    // Cap each individual fetch at 3s so one stalled IMAP/Gmail message cannot starve the remaining budget.
+                    let perMessageTimeout = min(remaining, 3.0)
+                    let fetched = await Self.fetchMailBodyWithTimeout(messageID: msgID, timeout: perMessageTimeout)
+                    if let fetched {
+                        if !fetched.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            bodyText = fetched.text
+                        } else if !fetched.html.isEmpty {
+                            let rawHTML = fetched.html
+                            bodyText = await Task.detached(priority: .utility) {
+                                AgentMailText.stripHTML(rawHTML)
+                            }.value
+                        } else {
+                            bodyText = ""
+                        }
+                        bodyHydrated = true
+                        hydrated += 1
+                    } else {
+                        unhydrated += 1
+                    }
+                } else {
+                    unhydrated += 1
+                }
+            }
+            var row: [String: Any] = [
+                "id": m.id,
+                "chatID": m.chatID,
+                "account": m.accountEmail,
+                "network": m.network,
+                "from": m.from,
+                "subject": m.subject,
+                "tsMS": m.tsMS,
+                "isFromMe": m.isFromMe
+            ]
+            if includeBody {
+                // Match SQLite SUBSTR(..., 1, 6001) scalar budget without splitting grapheme clusters.
+                let truncated = bodyText.unicodeScalars.count > 6000
+                if truncated {
+                    var trimmed = String()
+                    trimmed.reserveCapacity(6000)
+                    var scalarBudget = 0
+                    for ch in bodyText {
+                        let n = ch.unicodeScalars.count
+                        if scalarBudget + n > 6000 { break }
+                        trimmed.append(ch)
+                        scalarBudget += n
+                    }
+                    bodyText = trimmed
+                }
+                row["body"] = bodyText
+                row["bodyHydrated"] = bodyHydrated
+                row["bodyTruncated"] = truncated
+            }
+            items.append(row)
+        }
+
+        let acctRows: [[String: Any]] = accounts.map {
+            ["id": $0.id, "email": $0.email, "displayName": $0.displayName, "network": $0.network, "state": $0.state]
+        }
+        AppLog.write("agent: mail account=\(account.isEmpty ? "*" : account) results=\(items.count) hydrated=\(hydrated) unhydrated=\(unhydrated)")
+        return [
+            "ok": true,
+            "op": "mail",
+            "youAreUsingFrequency": NSApp.isActive,
+            "accounts": acctRows,
+            "count": items.count,
+            "unhydratedCount": unhydrated,
+            "messages": items
+        ]
+    }
+
+    private struct FetchedMailBody: Sendable {
+        let text: String
+        let html: String
+    }
+
+    /// Races a single `mail.body` RPC against a hard deadline so one stalled or non-cancellable
+    /// IMAP/Gmail fetch cannot hang the agent mail reply beyond the remaining budget.
+    private static func fetchMailBodyWithTimeout(messageID: Int64, timeout: TimeInterval) async -> FetchedMailBody? {
+        let clamped = max(0.05, timeout)
+        let box = OneShotBox<FetchedMailBody?>()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                box.install(continuation)
+                let rpcTask = Task { @MainActor in
+                    guard !Task.isCancelled,
+                          let res = try? await AppModel.shared.core.call("mail.body", ["message_id": messageID]) else {
+                        box.finish(nil)
+                        return
+                    }
+                    let b = MailBodyData(res)
+                    box.finish(FetchedMailBody(text: b.text, html: b.html))
+                }
+                let timeoutTask = Task.detached(priority: .utility) {
+                    try? await Task.sleep(nanoseconds: UInt64(clamped * 1_000_000_000))
+                    box.finish(nil)
+                }
+                box.setTasks(rpc: rpcTask, timeout: timeoutTask)
+            }
+        } onCancel: {
+            box.finish(nil)
+        }
     }
 
     /// Brings the tab a task is waiting in to the front of the main window, in its own space.

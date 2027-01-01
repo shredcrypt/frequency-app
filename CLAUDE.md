@@ -74,7 +74,12 @@ forward and never opens Frequency when it is closed.
 
 - `scripts/frequency-agent.sh accounts`
 - `scripts/frequency-agent.sh read --site web|profile2|profile3|profile4|fansly|instagram --url https://…`
+- `scripts/frequency-agent.sh mail [--account EMAIL] [--query WORDS] [--limit 1..100] [--no-body]`: read-only search in the synced email.
 - `scripts/frequency-agent-mcp.py` offers the same as an MCP server.
+- A page that is only an "are you human" check is handed to the person by itself, on every site. Never try to get past one.
+- Screenshots the person pastes into a note come back as `userPictures` (file paths): look at each one.
+- On battery or after several quick pages, a plain read loads on the low-power cores (`QuietLoad.swift`), so macOS doesn't list
+  Frequency under "Using Significant Energy". Never make background pages load flat out again.
 - Profile 2, 3 and 4 are extra browser profiles, each with its own cookies and sign-ins. On 3 and 4 a login page, captcha or code
   check opens a real tab and waits for the person.
 - Fansly pages stay closed while the Mac's VPN is off, unless that account's VPN setting is off.

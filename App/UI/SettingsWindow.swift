@@ -117,6 +117,11 @@ enum MemoryTrim {
         pending?.cancel()
         pending = nil
         pendingKind = nil
+        TabSnapshotCache.shared.clear()
+        ImageStudioStore.shared.trimMemory()
+        StreamImages.shared.purge()
+        RemoteThumbs.shared.clear()
+        AppModel.shared.trimLoadedWindows(includeMessages: true)
         trimCoreIfDue(minInterval: 10)
         let db = AppModel.shared.db
         let previous = worker
@@ -169,6 +174,11 @@ enum MemoryTrim {
             pendingKind = nil
             let db = kind == .background ? AppModel.shared.db : nil
             if kind == .background {
+                TabSnapshotCache.shared.clear()
+                ImageStudioStore.shared.trimMemory()
+                StreamImages.shared.purge()
+                RemoteThumbs.shared.clear()
+                AppModel.shared.trimLoadedWindows(includeMessages: false)
                 trimCoreIfDue(minInterval: 30)
             }
             let previous = worker

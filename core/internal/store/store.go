@@ -10,8 +10,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -22,43 +26,130 @@ import (
 //go:embed schema.sql
 var schemaSQL string
 
-var driverSeq atomic.Int64
+var (
+	rwDriverOnce sync.Once
+	roDriverOnce sync.Once
+)
 
-// registerDriver registers the driver whose connect hook applies our pragmas.
+// registerDriver registers the singleton SQLCipher driver (read-write or read-only) whose
+// connect hook applies our pragmas without leaking sql.Register entries across opens.
 // The key itself goes in SQLCipher's `hexkey` URI parameter, which is applied inside sqlite3_open
 // before the driver runs any statement (a PRAGMA key in the hook would be too late on reopen).
-func registerDriver() string {
-	name := fmt.Sprintf("sqlcipher-%d", driverSeq.Add(1))
-	sql.Register(name, &sqlite3.SQLiteDriver{
-		ConnectHook: func(c *sqlite3.SQLiteConn) error {
-			stmts := []string{
-				`PRAGMA journal_mode = WAL`,
-				`PRAGMA synchronous = NORMAL`,
-				`PRAGMA foreign_keys = ON`,
-				`PRAGMA busy_timeout = 5000`,
-				`PRAGMA temp_store = MEMORY`,
-				`PRAGMA cache_size = -4000`, // 4 MB page cache per connection
-			}
-			for _, s := range stmts {
-				if _, err := c.Exec(s, nil); err != nil {
-					return fmt.Errorf("store: %s: %w", strings.SplitN(s, "=", 2)[0], err)
+func registerDriver(readOnly bool) string {
+	if readOnly {
+		const name = "sqlcipher-ro"
+		roDriverOnce.Do(func() {
+			sql.Register(name, &sqlite3.SQLiteDriver{
+				ConnectHook: func(c *sqlite3.SQLiteConn) error {
+					stmts := []string{
+						`PRAGMA cipher_memory_security = OFF`, // process-global guard (default OFF in SQLCipher 4.5+; runs after initial DSN hexkey open)
+						`PRAGMA query_only = ON`,
+						`PRAGMA busy_timeout = 10000`,
+						`PRAGMA temp_store = MEMORY`,
+						`PRAGMA cache_size = -4096`, // 4 MB decrypted page cache (allocated lazily, released on ShrinkMemory)
+					}
+					for _, s := range stmts {
+						if _, err := c.Exec(s, nil); err != nil {
+							return fmt.Errorf("store: %s: %w", strings.SplitN(s, "=", 2)[0], err)
+						}
+					}
+					return nil
+				},
+			})
+		})
+		return name
+	}
+	const name = "sqlcipher-rw"
+	rwDriverOnce.Do(func() {
+		sql.Register(name, &sqlite3.SQLiteDriver{
+			ConnectHook: func(c *sqlite3.SQLiteConn) error {
+				stmts := []string{
+					`PRAGMA cipher_memory_security = OFF`, // process-global guard (default OFF in SQLCipher 4.5+; runs after initial DSN hexkey open)
+					`PRAGMA busy_timeout = 5000`,
+					`PRAGMA journal_mode = WAL`,
+					`PRAGMA synchronous = NORMAL`,
+					`PRAGMA foreign_keys = ON`,
+					`PRAGMA temp_store = MEMORY`,
+					`PRAGMA cache_size = -4096`,          // 4 MB page cache for writer
+					`PRAGMA wal_autocheckpoint = 1000`,   // checkpoint ~4 MB WAL bursts automatically
+					`PRAGMA journal_size_limit = 8388608`, // truncate on-disk WAL to <= 8 MB after checkpoints
 				}
-			}
-			return nil
-		},
+				for _, s := range stmts {
+					if _, err := c.Exec(s, nil); err != nil {
+						return fmt.Errorf("store: %s: %w", strings.SplitN(s, "=", 2)[0], err)
+					}
+				}
+				return nil
+			},
+		})
 	})
 	return name
 }
 
-// Open opens (creating if needed) an encrypted database at path with a 32-byte key.
+const readPoolMaxIdleConns = 1
+
+// isFileURI reports whether path already starts with a SQLite file: URI scheme (case-insensitive per RFC 3986).
+func isFileURI(path string) bool {
+	return len(path) >= 5 && strings.EqualFold(path[:5], "file:")
+}
+
+// sqliteDSN builds a SQLite URI DSN without double-prefixing existing file: URIs,
+// escaping %, ?, and # in plain filesystem paths and overriding required query keys safely.
+// Callers passing pre-built file: URIs with literal '+' in query values must percent-encode '+' as %2b.
+func sqliteDSN(path string, params ...[2]string) (string, error) {
+	var base string
+	q := url.Values{}
+	if isFileURI(path) {
+		raw := "file:" + path[5:] // SQLite's sqlite3ParseUri requires lowercase "file:"
+		if idx := strings.IndexByte(raw, '#'); idx >= 0 {
+			raw = raw[:idx]
+		}
+		if idx := strings.IndexByte(raw, '?'); idx >= 0 {
+			base = raw[:idx]
+			parsed, err := url.ParseQuery(raw[idx+1:])
+			if err != nil {
+				return "", fmt.Errorf("store: invalid URI query in %q: %w", base, err)
+			}
+			q = parsed
+		} else {
+			base = raw
+		}
+	} else {
+		r := strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23")
+		base = "file:" + r.Replace(path)
+	}
+	for _, kv := range params {
+		q.Set(kv[0], kv[1])
+	}
+	if len(q) == 0 {
+		return base, nil
+	}
+	return base + "?" + strings.ReplaceAll(q.Encode(), "+", "%20"), nil
+}
+
+// redactDSNPath strips any URI query or fragment so secret parameters (like hexkey) never leak into errors or logs.
+func redactDSNPath(path string) string {
+	if !isFileURI(path) {
+		return path
+	}
+	if idx := strings.IndexAny(path, "?#"); idx >= 0 {
+		return path[:idx]
+	}
+	return path
+}
+
+// Open opens (creating if needed) an encrypted writer database at path with a 32-byte key.
 func Open(path string, key []byte) (*sql.DB, error) {
 	if len(key) != 32 {
 		return nil, errors.New("store: key must be 32 bytes")
 	}
 	// SQLCipher `hexkey`: the 32 random Keychain bytes, stretched with PBKDF2-HMAC-SHA512.
 	// The Swift UI opens with the identical `PRAGMA hexkey` — keep the two in sync.
-	dsn := "file:" + path + "?hexkey=" + hex.EncodeToString(key) + "&_txlock=immediate"
-	db, err := sql.Open(registerDriver(), dsn)
+	dsn, err := sqliteDSN(path, [2]string{"hexkey", hex.EncodeToString(key)}, [2]string{"_txlock", "immediate"})
+	if err != nil {
+		return nil, err
+	}
+	db, err := sql.Open(registerDriver(false), dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -67,14 +158,41 @@ func Open(path string, key []byte) (*sql.DB, error) {
 	db.SetConnMaxIdleTime(0)
 	if err := db.Ping(); err != nil {
 		db.Close()
-		return nil, fmt.Errorf("store: open %s: %w", path, err)
+		return nil, fmt.Errorf("store: open %s: %w", redactDSNPath(path), err)
+	}
+	return db, nil
+}
+
+// OpenReadOnly opens a concurrent read-only pool to the same SQLCipher database so reads never queue behind writes.
+func OpenReadOnly(path string, key []byte) (*sql.DB, error) {
+	if len(key) != 32 {
+		return nil, errors.New("store: key must be 32 bytes")
+	}
+	dsn, err := sqliteDSN(path, [2]string{"hexkey", hex.EncodeToString(key)}, [2]string{"mode", "ro"})
+	if err != nil {
+		return nil, err
+	}
+	db, err := sql.Open(registerDriver(true), dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(2)
+	db.SetMaxIdleConns(readPoolMaxIdleConns)
+	db.SetConnMaxIdleTime(2 * time.Minute)
+	if err := db.Ping(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: open ro %s: %w", redactDSNPath(path), err)
 	}
 	return db, nil
 }
 
 // Store wraps the message database with the operations connectors need.
 type Store struct {
-	DB             *sql.DB
+	DB             *sql.DB // single writer connection
+	ReadDB         *sql.DB // concurrent read-only pool (query_only = ON)
+	path           string
+	lastOptimize   atomic.Int64 // unix nanos of last PRAGMA optimize
+	maintaining    atomic.Bool  // single-flight guard for Maintain
 	unarchiveOnNew atomic.Bool
 	// lastRemoved is the highest id of a message taken back before it was sent. SQLite would give that
 	// number to the next message, and everything filed under it (an upload, a preview) with it.
@@ -134,6 +252,41 @@ const (
 )
 
 func New(path string, key []byte) (*Store, error) {
+	// Overlap the read-only pool's PBKDF2 key derivation with the writer open when an existing
+	// WAL database already has its -shm file on disk (e.g. another process holds a reader open
+	// or after an unclean exit). Cleanly closed DBs have no -shm and open sequentially to avoid
+	// mode=ro recovery failures; if an overlapped open fails, we retry once after migrate().
+	var (
+		roDone chan struct{}
+		readDB *sql.DB
+		rerr   error
+	)
+	if path != "" && path != ":memory:" && !isFileURI(path) {
+		if st, serr := os.Stat(path); serr == nil && st.Size() > 0 {
+			if _, shmErr := os.Stat(path + "-shm"); shmErr == nil {
+				roDone = make(chan struct{})
+				go func() {
+					defer close(roDone)
+					// CGO PBKDF2 key derivation and ConnectHook pragmas are not interruptible via PingContext,
+					// so let the overlapped open complete without an artificially tight timeout.
+					readDB, rerr = OpenReadOnly(path, key)
+				}()
+			}
+		}
+	}
+	roTransferred := false
+	defer func() {
+		if roTransferred {
+			return
+		}
+		if roDone != nil {
+			<-roDone
+		}
+		if readDB != nil {
+			_ = readDB.Close()
+		}
+	}()
+
 	db, err := Open(path, key)
 	if err != nil {
 		return nil, err
@@ -158,7 +311,21 @@ func New(path string, key []byte) (*Store, error) {
 	if userVer == 0 || migrated {
 		_, _ = db.Exec(`PRAGMA optimize`)
 	}
-	s := &Store{DB: db}
+	if roDone != nil {
+		<-roDone
+		if rerr != nil {
+			// Retry once now that the writer has completed WAL setup and migrations.
+			readDB, rerr = OpenReadOnly(path, key)
+		}
+	} else {
+		readDB, rerr = OpenReadOnly(path, key)
+	}
+	if rerr != nil {
+		slog.Warn("store: read-only pool unavailable, falling back to writer", "err", rerr)
+	}
+	s := &Store{DB: db, ReadDB: readDB, path: path}
+	roTransferred = true
+	s.lastOptimize.Store(time.Now().UnixNano())
 	if v, ok, _ := s.Setting(context.Background(), "chat.unarchiveOnNew"); ok && v == "1" {
 		s.unarchiveOnNew.Store(true)
 	}
@@ -166,8 +333,8 @@ func New(path string, key []byte) (*Store, error) {
 		n, _ := strconv.ParseInt(v, 10, 64)
 		s.lastRemoved.Store(n)
 	}
-	prep := func(dst **sql.Stmt, q string) error {
-		st, perr := db.Prepare(q)
+	prep := func(target *sql.DB, dst **sql.Stmt, q string) error {
+		st, perr := target.Prepare(q)
 		if perr != nil {
 			return perr
 		}
@@ -175,29 +342,38 @@ func New(path string, key []byte) (*Store, error) {
 		return nil
 	}
 	for _, pair := range []struct {
-		dst **sql.Stmt
-		q   string
+		target *sql.DB
+		dst    **sql.Stmt
+		q      string
 	}{
-		{&s.stmtInsertMsg, sqlInsertMsg},
-		{&s.stmtChatFromMe, sqlChatFromMe},
-		{&s.stmtChatFromMeClearDraft, sqlChatFromMeClearDraft},
-		{&s.stmtChatIncoming, sqlChatIncoming},
-		{&s.stmtChatIncomingUnarch, sqlChatIncomingUnarch},
-		{&s.stmtChatLookup, sqlChatLookup},
-		{&s.stmtChatByID, sqlChatByID},
-		{&s.stmtAccountByID, sqlAccountByID},
-		{&s.stmtInsertOutgoingMsg, sqlInsertOutgoingMsg},
-		{&s.stmtPutOutbox, sqlPutOutbox},
-		{&s.stmtDeleteOutbox, sqlDeleteOutbox},
-		{&s.stmtInsertRateEvent, sqlInsertRateEvent},
-		{&s.stmtMarkSent, sqlMarkSent},
+		{db, &s.stmtInsertMsg, sqlInsertMsg},
+		{db, &s.stmtChatFromMe, sqlChatFromMe},
+		{db, &s.stmtChatFromMeClearDraft, sqlChatFromMeClearDraft},
+		{db, &s.stmtChatIncoming, sqlChatIncoming},
+		{db, &s.stmtChatIncomingUnarch, sqlChatIncomingUnarch},
+		{db, &s.stmtChatLookup, sqlChatLookup},
+		{s.Reader(), &s.stmtChatByID, sqlChatByID},
+		{s.Reader(), &s.stmtAccountByID, sqlAccountByID},
+		{db, &s.stmtInsertOutgoingMsg, sqlInsertOutgoingMsg},
+		{db, &s.stmtPutOutbox, sqlPutOutbox},
+		{db, &s.stmtDeleteOutbox, sqlDeleteOutbox},
+		{db, &s.stmtInsertRateEvent, sqlInsertRateEvent},
+		{db, &s.stmtMarkSent, sqlMarkSent},
 	} {
-		if err := prep(pair.dst, pair.q); err != nil {
+		if err := prep(pair.target, pair.dst, pair.q); err != nil {
 			s.Close()
 			return nil, err
 		}
 	}
 	return s, nil
+}
+
+// Reader returns the concurrent read-only pool when available, falling back to the writer DB.
+func (s *Store) Reader() *sql.DB {
+	if s != nil && s.ReadDB != nil {
+		return s.ReadDB
+	}
+	return s.DB
 }
 
 func (s *Store) Close() error {
@@ -211,16 +387,90 @@ func (s *Store) Close() error {
 			_ = st.Close()
 		}
 	}
-	if s.DB != nil {
-		_, _ = s.DB.Exec(`PRAGMA optimize`)
+	if s.ReadDB != nil {
+		_ = s.ReadDB.Close()
+		s.ReadDB = nil
 	}
-	return s.DB.Close()
+	if s.DB != nil {
+		_, _ = s.DB.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+		return s.DB.Close()
+	}
+	return nil
 }
 
-// ShrinkMemory asks SQLite to release unused page-cache pages back to the allocator.
+// WALSizeBytes returns the current on-disk size of the SQLite WAL file (0 if absent).
+func (s *Store) WALSizeBytes() int64 {
+	if s == nil || s.path == "" || s.path == ":memory:" || isFileURI(s.path) {
+		return 0
+	}
+	st, err := os.Stat(s.path + "-wal")
+	if err != nil {
+		return 0
+	}
+	return st.Size()
+}
+
+// Checkpoint flushes WAL frames back into the main database file so multi-hour sessions never accumulate WAL bloat.
+func (s *Store) Checkpoint(ctx context.Context, truncate bool) (busy, logFrames, checkpointed int, err error) {
+	if s == nil || s.DB == nil {
+		return 0, 0, 0, nil
+	}
+	mode := "PASSIVE"
+	if truncate {
+		mode = "TRUNCATE"
+	}
+	err = s.DB.QueryRowContext(ctx, `PRAGMA wal_checkpoint(`+mode+`)`).Scan(&busy, &logFrames, &checkpointed)
+	return busy, logFrames, checkpointed, err
+}
+
+// Maintain performs periodic long-session SQLCipher maintenance: WAL checkpointing and optional PRAGMA optimize.
+func (s *Store) Maintain(ctx context.Context, forceTruncate, runOptimize bool) (walBefore, walAfter int64) {
+	if s == nil || s.DB == nil {
+		return 0, 0
+	}
+	if !s.maintaining.CompareAndSwap(false, true) {
+		cur := s.WALSizeBytes()
+		return cur, cur
+	}
+	defer s.maintaining.Store(false)
+	walBefore = s.WALSizeBytes()
+	const truncateThreshold = 4 << 20 // 4 MB
+	const passiveThreshold = 512 << 10 // 512 KB
+	if forceTruncate || walBefore >= truncateThreshold {
+		if busy, _, _, err := s.Checkpoint(ctx, true); err != nil {
+			slog.Warn("store: wal truncate checkpoint failed", "err", err)
+		} else if busy != 0 {
+			slog.Warn("store: wal truncate checkpoint busy", "wal_kb", walBefore>>10)
+		}
+	} else if walBefore >= passiveThreshold {
+		if _, _, _, err := s.Checkpoint(ctx, false); err != nil {
+			slog.Warn("store: wal passive checkpoint failed", "err", err)
+		}
+	}
+	if runOptimize {
+		nowNS := time.Now().UnixNano()
+		last := s.lastOptimize.Load()
+		if nowNS-last >= int64(2*time.Hour) && s.lastOptimize.CompareAndSwap(last, nowNS) {
+			_, _ = s.DB.ExecContext(ctx, `PRAGMA optimize`)
+		}
+	}
+	walAfter = s.WALSizeBytes()
+	return walBefore, walAfter
+}
+
+// ShrinkMemory releases unused SQLCipher page caches on both writer and reader pools.
 func (s *Store) ShrinkMemory(ctx context.Context) {
-	if s != nil && s.DB != nil {
+	if s == nil {
+		return
+	}
+	if s.DB != nil {
 		_, _ = s.DB.ExecContext(ctx, `PRAGMA shrink_memory`)
+	}
+	if s.ReadDB != nil {
+		// Drop currently idle reader connections immediately so their SQLCipher page caches are freed back to the OS
+		// without opening a throwaway reader connection (any in-flight reader expires after ConnMaxIdleTime).
+		s.ReadDB.SetMaxIdleConns(0)
+		s.ReadDB.SetMaxIdleConns(readPoolMaxIdleConns)
 	}
 }
 
@@ -250,7 +500,7 @@ func (s *Store) UpsertAccount(ctx context.Context, network, remoteID, name strin
 }
 
 func (s *Store) Accounts(ctx context.Context) ([]Account, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT id, network, remote_id, display_name, space, enabled, state, state_detail, config FROM accounts ORDER BY id`)
+	rows, err := s.Reader().QueryContext(ctx, `SELECT id, network, remote_id, display_name, space, enabled, state, state_detail, config FROM accounts ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -272,7 +522,7 @@ func (s *Store) Account(ctx context.Context, id int64) (Account, error) {
 	if s.stmtAccountByID != nil {
 		row = s.stmtAccountByID.QueryRowContext(ctx, id)
 	} else {
-		row = s.DB.QueryRowContext(ctx, sqlAccountByID, id)
+		row = s.Reader().QueryRowContext(ctx, sqlAccountByID, id)
 	}
 	err := row.Scan(&a.ID, &a.Network, &a.RemoteID, &a.DisplayName, &a.Space, &a.Enabled, &a.State, &a.StateDetail, &a.Config)
 	return a, err
@@ -362,7 +612,7 @@ func (s *Store) Chat(ctx context.Context, id int64) (Chat, error) {
 	if s.stmtChatByID != nil {
 		row = s.stmtChatByID.QueryRowContext(ctx, id)
 	} else {
-		row = s.DB.QueryRowContext(ctx, sqlChatByID, id)
+		row = s.Reader().QueryRowContext(ctx, sqlChatByID, id)
 	}
 	err := row.Scan(&c.ID, &c.AccountID, &c.RemoteID, &c.Kind, &c.Title, &c.HasContacted)
 	return c, err
@@ -560,7 +810,7 @@ func previewOf(m Message) string {
 func (s *Store) Message(ctx context.Context, id int64) (Message, error) {
 	var m Message
 	var remote, reply sql.NullString
-	err := s.DB.QueryRowContext(ctx, `SELECT id, chat_id, remote_id, sender_id, sender_name, is_from_me, ts, kind, body, reply_to, status FROM messages WHERE id = ?`, id).
+	err := s.Reader().QueryRowContext(ctx, `SELECT id, chat_id, remote_id, sender_id, sender_name, is_from_me, ts, kind, body, reply_to, status FROM messages WHERE id = ?`, id).
 		Scan(&m.ID, &m.ChatID, &remote, &m.SenderID, &m.SenderName, &m.IsFromMe, &m.TS, &m.Kind, &m.Body, &reply, &m.Status)
 	m.RemoteID, m.ReplyTo = remote.String, reply.String
 	return m, err
@@ -800,7 +1050,7 @@ func (s *Store) DeleteOutbox(ctx context.Context, messageID int64) error {
 }
 
 func (s *Store) Outbox(ctx context.Context) ([]OutboxItem, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT message_id, account_id, not_before, attempts, payload FROM outbox ORDER BY not_before, message_id`)
+	rows, err := s.Reader().QueryContext(ctx, `SELECT message_id, account_id, not_before, attempts, payload FROM outbox ORDER BY not_before, message_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -820,7 +1070,7 @@ func (s *Store) Outbox(ctx context.Context) ([]OutboxItem, error) {
 
 func (s *Store) Setting(ctx context.Context, key string) (string, bool, error) {
 	var v string
-	err := s.DB.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&v)
+	err := s.Reader().QueryRowContext(ctx, `SELECT value FROM settings WHERE key = ?`, key).Scan(&v)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
@@ -837,7 +1087,7 @@ func (s *Store) SetSetting(ctx context.Context, key, value string) error {
 
 func (s *Store) SyncState(ctx context.Context, accountID int64, key string) (string, error) {
 	var v string
-	err := s.DB.QueryRowContext(ctx, `SELECT value FROM sync_state WHERE account_id = ? AND key = ?`, accountID, key).Scan(&v)
+	err := s.Reader().QueryRowContext(ctx, `SELECT value FROM sync_state WHERE account_id = ? AND key = ?`, accountID, key).Scan(&v)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
