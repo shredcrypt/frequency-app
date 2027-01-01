@@ -560,6 +560,7 @@ struct StudioToolbarContextual: View {
 
     var body: some View {
         HStack(spacing: 2) {
+            InstagramSaveButtons()
             if model.canGoBackToMessages {
                 StudioToolButton(symbol: "tray", help: "Back to messages") { model.backToMessages() }
             }
@@ -577,6 +578,33 @@ struct StudioToolbarContextual: View {
             if model.filter.isChatFilter, model.selectedChat?.kind == "mail_thread" {
                 StudioToolButton(symbol: "envelope.badge", help: "Mark as Unread (⌘⇧U)") { model.markSelectedChatUnread() }
             }
+        }
+    }
+}
+
+/// Save Video and, next to it, the same Downloads button browser pages have (they show their own).
+private struct InstagramSaveButtons: View {
+    @Environment(AppModel.self) private var model
+
+    @MainActor
+    static func hasContent(model: AppModel) -> Bool { InstagramSave.isShown(for: model.filter) }
+
+    var body: some View {
+        if Self.hasContent(model: model) {
+            Button {
+                InstagramSave.shared.save(from: model.filter)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.down.to.line").font(.system(size: 12, weight: .medium))
+                    Text("Save Video").font(studioChromeFont(11.5, weight: .medium)).lineLimit(1).fixedSize()
+                }
+                .padding(.horizontal, 6)
+                .frame(height: studioToolbarControl)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(StudioChromeIconStyle(shape: .rounded))
+            .help("Save the video on screen to Downloads")
+            if case .instagram = model.filter { BrowserDownloadsMenu() }
         }
     }
 }

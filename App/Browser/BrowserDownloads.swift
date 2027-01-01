@@ -64,6 +64,8 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
     @ObservationIgnored private var tick: Task<Void, Never>?
     private var active: [UUID: WKDownload] = [:]
     private var ids: [ObjectIdentifier: UUID] = [:]
+    /// Downloads something else runs: how to stop each one.
+    @ObservationIgnored private var stoppers: [UUID: (UUID) -> Void] = [:]
 
     private override init() {
         super.init()
@@ -181,6 +183,12 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
     }
 
     func stop(_ id: UUID) {
+        if let stopper = stoppers.removeValue(forKey: id) {
+            update(id) { $0.state = .stopped }
+            stopper(id)
+            AppLog.write("browser download: stopped")
+            return
+        }
         guard items.first(where: { $0.id == id })?.state == .downloading,
               let download = active[id] else { return }
         update(id) { $0.state = .stopped }
@@ -253,6 +261,35 @@ final class BrowserDownloads: NSObject, WKDownloadDelegate {
         items.insert(item, at: 0)
         showTick()
         rememberFinished()
+    }
+
+    /// A file something else in Frequency fetches (InstagramSave). It shows here like any other download;
+    /// `stop` is called when the person presses Stop.
+    func begin(name: String, stop: @escaping (UUID) -> Void) -> UUID {
+        let item = BrowserDownloadItem(id: UUID(), name: name)
+        items.insert(item, at: 0)
+        stoppers[item.id] = stop
+        return item.id
+    }
+
+    func progress(_ id: UUID, received: Int64, expected: Int64) {
+        guard let item = items.first(where: { $0.id == id }), item.state == .downloading else { return }
+        var new = item
+        new.received = received
+        new.expected = expected
+        if new.text != item.text { update(id) { $0 = new } }
+    }
+
+    func finish(_ id: UUID, file: URL) {
+        stoppers[id] = nil
+        update(id) { $0.name = file.lastPathComponent; $0.destination = file; $0.state = .done }
+        showTick()
+        rememberFinished()
+    }
+
+    func fail(_ id: UUID, because why: String) {
+        stoppers[id] = nil
+        fail(id, why)
     }
 
     var activeCount: Int { items.filter { $0.state == .downloading }.count }

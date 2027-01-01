@@ -1,4 +1,7 @@
 import Foundation
+#if os(macOS)
+import Security
+#endif
 
 /// Where this copy of Frequency keeps its files. The test app is a separate empty app.
 /// It must not read the real app's chats, saved keys, or log.
@@ -30,6 +33,29 @@ enum AppHome {
     static func keepsKeysInKeychain(bundleID: String) -> Bool { !isTestApp(bundleID) }
 
     static let testKeysFileName = "test-keys.json"
+
+    #if os(macOS)
+    /// WebKit keeps one Keychain entry of its own per app, to protect what web pages save. Every rebuilt test app counts as
+    /// a stranger to the entry the last build made, so macOS asked for the Mac password again and again. The test app may
+    /// never ask: an entry it can't read is thrown away (it only protects test pages) and WebKit makes a new one.
+    /// Call before any page exists.
+    /// Gives how throwing an old entry away went, or nil when there was none to throw away.
+    static func neverAskForPasswordInTestApp() -> OSStatus? {
+        guard isTestApp(bundleID) else { return nil }
+        SecKeychainSetUserInteractionAllowed(false) // this app only; macOS refuses quietly instead of asking
+        let entry: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
+                                    kSecAttrAccount as String: "com.apple.WebKit.WebCrypto.master+" + testBundleID]
+        func ask(_ what: CFString) -> (OSStatus, CFTypeRef?) {
+            var out: CFTypeRef?
+            return (SecItemCopyMatching(entry.merging([what as String: true]) { $1 } as CFDictionary, &out), out)
+        }
+        let status = ask(kSecReturnData).0
+        guard status != errSecSuccess, status != errSecItemNotFound, let item = ask(kSecReturnRef).1,
+              CFGetTypeID(item) == SecKeychainItemGetTypeID() else { return nil }
+        // SecItemDelete refuses another build's entry; this older call doesn't.
+        return SecKeychainItemDelete(item as! SecKeychainItem)
+    }
+    #endif
 
     static var bundleID: String { Bundle.main.bundleIdentifier ?? "" }
 

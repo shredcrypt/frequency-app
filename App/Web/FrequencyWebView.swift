@@ -208,6 +208,7 @@ class FrequencyWebView: MediaLockWebView {
     override func menu(for event: NSEvent) -> NSMenu? {
         let menu = super.menu(for: event) ?? NSMenu()
         Self.addPDFItem(to: menu, target: self)
+        addSaveVideoItem(to: menu, event)
         return menu
     }
 
@@ -216,6 +217,27 @@ class FrequencyWebView: MediaLockWebView {
     override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
         super.willOpenMenu(menu, with: event)
         Self.addPDFItem(to: menu, target: self)
+        addSaveVideoItem(to: menu, event)
+    }
+
+    // MARK: Save Instagram Video
+
+    private static let saveVideoItemID = "frequency.saveInstagramVideo"
+
+    /// Instagram pages only, at the top: saves the video under the pointer.
+    private func addSaveVideoItem(to menu: NSMenu, _ event: NSEvent) {
+        guard InstagramSave.isInstagram(url), bounds.width > 0, bounds.height > 0,
+              !menu.items.contains(where: { $0.identifier?.rawValue == Self.saveVideoItemID }) else { return }
+        let p = convert(event.locationInWindow, from: nil)
+        let item = NSMenuItem(title: "Save Instagram Video", action: #selector(saveInstagramVideo(_:)), keyEquivalent: "")
+        item.identifier = NSUserInterfaceItemIdentifier(Self.saveVideoItemID)
+        item.target = self
+        item.representedObject = NSValue(point: NSPoint(x: p.x / bounds.width, y: (isFlipped ? p.y : bounds.height - p.y) / bounds.height))
+        menu.insertItem(item, at: 0)
+    }
+
+    @objc private func saveInstagramVideo(_ sender: NSMenuItem) {
+        InstagramSave.shared.save(from: self, at: (sender.representedObject as? NSValue)?.pointValue)
     }
 
     private static func addPDFItem(to menu: NSMenu, target: FrequencyWebView) {

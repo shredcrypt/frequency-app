@@ -41,6 +41,9 @@ enum PracticeChats {
     /// Before the engine starts, or it would try to connect the made-up accounts a crash left behind.
     static func beforeEngine() {
         guard AppHome.isTestApp(AppHome.bundleID) else { return }
+        if let gone = AppHome.neverAskForPasswordInTestApp() {
+            AppLog.write("keychain: threw away the web page key of an older test build (\(gone))")
+        }
         if wanted(CommandLine.arguments) || CommandLine.arguments.contains("--check-box-top") {
             // The layout Frequency is used in, unless another one was picked in the test app.
             UserDefaults.standard.register(defaults: ["layout.mode": LayoutMode.compact.rawValue])

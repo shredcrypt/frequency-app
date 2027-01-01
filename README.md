@@ -66,6 +66,7 @@ Never ask the person to paste passwords or keys into a chat. They type them into
 **Good to know**
 
 - Bookmarks: **Settings → Browser** imports them from Chrome or Safari. Doing it again adds only what is new.
+- Instagram: **Save Video** at the top right saves the video on screen to Downloads. Right-click on a video works too.
 - Language: **Settings → Layout**, English or 繁體中文 (Traditional Chinese).
 - The message box can sit at the top of a chat instead of the bottom: **Settings → Chat**, or ⌥⌘B.
 - What an AI tool may do on websites through Frequency: **Settings → AI on Websites**.

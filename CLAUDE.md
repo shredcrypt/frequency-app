@@ -153,3 +153,10 @@ forward and never opens Frequency when it is closed.
   Never remove that. Check: `--check-web-typing [--web-draftjs --typing-url <editor page>]`; `--web-smart-quotes-on` shows it failing.
 - FrequencyTest keeps its keys in `~/Library/Application Support/FrequencyTest/test-keys.json`, never the Keychain
   (an ad-hoc signed rebuild made macOS ask for the Mac password ~10 times per launch).
+  WebKit's own entry ("Frequency Test WebCrypto Master Key") asked the same way: `AppHome.neverAskForPasswordInTestApp()` turns every
+  Keychain question off in the test app. Never remove it.
+- Save Instagram video (`InstagramSave.swift`): only on a person's press (Save Video in the toolbar, or right-click on the video), never
+  from an AI task. One look at the page's own player gives the file's address: React's data on the `<video>` (`__reactFiber$…`, visible only
+  in the `.page` world), then `hdSrc` / `sdSrc` / `manifest` a few levels up. `<video src>` alone is usually a `blob:` and can't be fetched.
+  The page's own web view fetches it, so it uses that account's tunnel; never fetch it with `URLSession`. Suddenly "didn't give a file" on
+  every video = Instagram renamed those fields. Check: `--check-instagram-save <folder> [public reel address]` (sample files: see the file's top).

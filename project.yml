@@ -234,6 +234,7 @@ targets:
       - path: App/Web/TunnelPolicy.swift
       - path: App/Agent/AgentJob.swift
       - path: App/Agent/InstagramSight.swift
+      - path: App/Web/InstagramVideoPlan.swift
       - path: App/Agent/AgentSummary.swift
       - path: App/Browser/AutoFillLogic.swift
       - path: App/Browser/BrowserFormRelay.swift

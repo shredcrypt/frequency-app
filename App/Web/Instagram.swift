@@ -439,6 +439,7 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
         for p in profiles where p.usesDedicatedTunnel && p.tunnelID == tunnelID {
             PopupWindows.shared.closeAll(forProfileID: p.id)
             AgentDesk.shared.abortIsolatedRuns(forProfileID: p.id, reason: "\(p.name)'s VPN tunnel is reconnecting.")
+            InstagramSave.shared.stop(account: p.id)
             if let wv = webViews[p.id] { AccountPageLoads.shared.pause(p.id, wv) }
         }
     }
@@ -926,6 +927,7 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
 
     private func sleepWebViewOnly(_ id: UUID) {
         PopupWindows.shared.closeAll(forProfileID: id)
+        InstagramSave.shared.stop(account: id)
         AccountPageLoads.shared.forget(id)
         guard let wv = webViews.removeValue(forKey: id) else { return }
         viewToProfile.removeValue(forKey: ObjectIdentifier(wv))
