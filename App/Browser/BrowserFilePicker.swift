@@ -19,6 +19,7 @@ enum BrowserFilePicker {
         let finish: (NSApplication.ModalResponse) -> Void = { answer in
             let files = answer == .OK ? panel.urls : nil
             AppLog.write("browser: file picker returned \(files?.count ?? 0) file(s)")
+            if let files { (webView as? FrequencyWebView)?.getsFile(bytes: FrequencyWebView.size(of: files)) }
             completion(files)
         }
         if let window = webView.window {

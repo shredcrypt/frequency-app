@@ -20,6 +20,8 @@ enum VideoPlayCheck {
         for w in NSApp.windows {
             w.setFrameOrigin(NSPoint(x: -40_000, y: -40_000))
             w.orderOut(nil)
+            // Two main windows would show the same tab, and whichever draws last takes the page.
+            if w.styleMask.contains(.titled) { w.contentView = NSView() }
         }
         var failures: [String] = []
         func check(_ name: String, _ ok: Bool, _ detail: String) {

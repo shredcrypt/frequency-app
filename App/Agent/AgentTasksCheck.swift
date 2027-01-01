@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
 
 /// Test app only (`--check-agent-tasks <dir> <path to frequency-agent.sh>`): several background asks at
@@ -56,7 +57,7 @@ enum AgentTasksCheck {
         for lane in activity.pauses.keys { activity.resume(lane: lane) }
 
         // One part alone, each about a minute.
-        let parts = ["--only-typing", "--only-waiting", "--only-moving", "--only-switches", "--only-human", "--only-gentle", "--only-note", "--only-tasks"].filter { CommandLine.arguments.contains($0) }
+        let parts = ["--only-typing", "--only-waiting", "--only-moving", "--only-switches", "--only-human", "--only-gentle", "--only-holding", "--only-note", "--only-tasks"].filter { CommandLine.arguments.contains($0) }
         // Each is a part of its own, so they can run at the same time (each in a home folder of its own).
         if !parts.isEmpty, !parts.contains("--only-tasks") {
             if parts.contains("--only-typing") { await clicksAndTyping(script, check) }
@@ -65,6 +66,7 @@ enum AgentTasksCheck {
             if parts.contains("--only-switches") { await switches(script, check, out) }
             if parts.contains("--only-human") { await humanChecks(script, check, out) }
             if parts.contains("--only-gentle") { await gentleLoads(script, check, out) }
+            if parts.contains("--only-holding") { await holding(script, check) }
             if parts.contains("--only-note") { await notePictures(script, check, out) }
             AppLog.write("check agent-tasks: finished failures=\(failures)")
             try? await Task.sleep(for: .seconds(1))
@@ -186,10 +188,24 @@ enum AgentTasksCheck {
         // Passed: only the page changes, nobody presses Done.
         let from = Date()
         let passing = read()
+        // The first 12 seconds the site may let it through by itself: full speed then too, though the page only reads.
+        var waiting = -1, reads = false
+        for _ in 0..<400 {
+            if let w = activity.tasks.compactMap(\.page?.web).first as? FrequencyWebView, w.title == "Just a moment..." {
+                try? await Task.sleep(for: .seconds(3))
+                waiting = QuietLoad.process(of: w).map(priority) ?? -1
+                reads = w.use == .taskReads
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        check("the_sites_own_check_has_full_speed", waiting > 4 && reads, "priority=\(waiting) reads=\(reads)")
         let first = await waitForHandoff()
         check("check_page_asks_by_itself", first != nil && first?.tabID == nil, "after \(Int(Date().timeIntervalSince(from))) s: \(first?.message ?? "never")")
         try? await Task.sleep(for: .seconds(3))
         check("check_page_keeps_waiting", activity.handoff === first && first != nil, "")
+        let speed = activity.shown?.page?.web.flatMap { QuietLoad.process(of: $0) }.map(priority) ?? -1
+        check("check_page_has_full_speed", speed > 4, "priority=\(speed)")
         if let w = NSApp.windows.first(where: { $0.identifier?.rawValue == "agent-task" }), let v = w.contentView,
            let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
             v.cacheDisplay(in: v.bounds, to: rep)
@@ -214,8 +230,83 @@ enum AgentTasksCheck {
         // A normal page isn't held up.
         AgentPage.checkHTML = "<title>Fine</title><body><p>Hello</p></body>"
         let quick = Date()
-        let d = await read().1()
-        check("normal_page_is_not_held_up", d["ok"] as? Bool == true && d["handedOff"] == nil && Date().timeIntervalSince(quick) < 8, "\(Int(Date().timeIntervalSince(quick))) s")
+        let d = await read().1(), took = Date().timeIntervalSince(quick)
+        // A page has full speed from the first press on, also while it then waits for what it sent and while energy is being saved
+        // (`--energy-saving`). So has every Instagram page.
+        let press = read(["--click", "js:(() => { setTimeout(() => document.body.append('It was sent'), 9000); document.body.click(); const t = performance.now(); while (performance.now() - t < 2000); return 1 })()", "--click", "wait:It was sent"])
+        var pressed = -1, sending = -1
+        for _ in 0..<400 {
+            if let w = activity.tasks.compactMap(\.page?.web).first as? FrequencyWebView, w.use == .taskActs, let pid = QuietLoad.process(of: w) {
+                try? await Task.sleep(for: .milliseconds(300))
+                pressed = priority(pid)
+                try? await Task.sleep(for: .seconds(8))
+                sending = QuietLoad.process(of: w) == pid ? priority(pid) : -2
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        let p = await press.1()
+        check("a_press_has_full_speed", p["ok"] as? Bool == true && pressed > 4, "priority=\(pressed) \(p["error"] ?? "")")
+        check("still_while_it_sends", p["ok"] as? Bool == true && sending > 4, "priority=\(sending)")
+        let own = FrequencyWebView(frame: NSRect(x: 0, y: 0, width: 300, height: 300), configuration: WKWebViewConfiguration())
+        own.loadHTMLString("<p>made up</p>", baseURL: URL(string: "https://www.instagram.com/"))
+        let instagram = own.needsFullSpeed
+        own.loadHTMLString("<p>made up</p>", baseURL: URL(string: "https://example.com/"))
+        check("instagram_is_never_slowed", instagram && !own.needsFullSpeed, "instagram=\(instagram) other=\(own.needsFullSpeed)")
+        let step = FrequencyWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        step.openedBy = own
+        own.use = .taskActs
+        let during = step.needsFullSpeed
+        own.use = .yours // the task let go of it
+        check("a_tab_opened_from_your_turn_is_not_slowed", during && !step.needsFullSpeed, "during=\(during) after=\(step.needsFullSpeed)")
+        let wasFast = own.needsFullSpeed
+        let hour = ProcessInfo.processInfo.systemUptime + 3600
+        own.getsFile(bytes: 300_000_000)
+        let fast = own.needsFullSpeed, anHourLater = own.sendsFile(at: hour)
+        own.loadHTMLString("<p>made up</p>", baseURL: URL(string: "https://upload.example.com/done"))
+        let sameSite = own.needsFullSpeed
+        own.loadHTMLString("<p>made up</p>", baseURL: URL(string: "https://example.org/"))
+        check("a_page_you_gave_a_file_is_not_slowed", !wasFast && fast && anHourLater && sameSite && !own.needsFullSpeed,
+              "before=\(wasFast) after=\(fast) an hour later=\(anHourLater) same site=\(sameSite) another site=\(own.needsFullSpeed)")
+        // The same for a pasted picture, from a clipboard of its own; pasted words change nothing.
+        let board = NSPasteboard(name: NSPasteboard.Name("local.frequency.testapp.page-paste-check"))
+        defer { board.clearContents(); board.releaseGlobally() }
+        let paste = NSMenuItem(title: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        let chat = FrequencyWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        chat.loadHTMLString("<p>made up</p>", baseURL: URL(string: "https://example.com/"))
+        board.clearContents(); board.setString("words", forType: .string)
+        FrequencyWebView.pasted(paste, into: chat, from: board)
+        let words = chat.needsFullSpeed
+        board.clearContents(); board.setData(NSImage(size: NSSize(width: 4, height: 4), flipped: false) { NSColor.red.setFill(); $0.fill(); return true }.tiffRepresentation, forType: .tiff)
+        FrequencyWebView.pasted(NSMenuItem(title: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c"), into: chat, from: board)
+        let copied = chat.needsFullSpeed
+        FrequencyWebView.pasted(paste, into: chat, from: board)
+        check("a_page_you_pasted_a_picture_into_is_not_slowed", !words && !copied && chat.needsFullSpeed && !chat.sendsFile(at: hour),
+              "words=\(words) copied=\(copied) picture=\(chat.needsFullSpeed)")
+        // A file that only comes after the drop (a video from Photos, an attachment from Mail), and moving things inside the page.
+        func drop(_ type: UTType, _ times: Int = 1, from source: Any? = nil) -> (now: Bool, anHourLater: Bool) {
+            let page = FrequencyWebView(frame: .zero, configuration: WKWebViewConfiguration())
+            page.loadHTMLString("<p>made up</p>", baseURL: URL(string: "https://example.com/"))
+            board.clearContents()
+            board.writeObjects((0..<times).map { _ in NSFilePromiseProvider(fileType: type.identifier, delegate: NoFile.shared) })
+            page.dropped(board, from: source as? String == "itself" ? page : source)
+            return (page.needsFullSpeed, page.sendsFile(at: hour))
+        }
+        let video = drop(.quickTimeMovie, from: chat), picture = drop(.jpeg), many = drop(.heic, 8), inside = drop(.jpeg, from: "itself")
+        check("a_page_you_dropped_a_video_from_photos_on_is_not_slowed", video == (true, true) && picture == (true, false) && many == (true, true) && inside == (false, false),
+              "video=\(video) picture=\(picture) many=\(many) inside the page=\(inside)")
+        // A load nobody told Frequency about, like a swipe back or Reload in the page's own menu, gets its second too.
+        try? await Task.sleep(for: .seconds(1))
+        chat.hurryUntil = 0
+        _ = try? await chat.evaluateJavaScript("location.reload(); 1")
+        for _ in 0..<40 where chat.hurryUntil == 0 { try? await Task.sleep(for: .milliseconds(50)) }
+        check("every_load_gets_its_second", chat.hurryUntil > 0, "")
+        // The app's own Paste item is one the watch knows.
+        func items(_ m: NSMenu?) -> [NSMenuItem] { (m?.items ?? []).flatMap { [$0] + items($0.submenu) } }
+        let pasteItems = items(NSApp.mainMenu).filter { $0.keyEquivalent == "v" && $0.keyEquivalentModifierMask == .command }
+        check("the_paste_menu_is_known", pasteItems.contains { $0.action == #selector(NSText.paste(_:)) }, pasteItems.map { "\($0.title) \($0.action.map(NSStringFromSelector) ?? "none")" }.joined(separator: ", "))
+        check("sound_can_be_seen", own.responds(to: NSSelectorFromString("_isPlayingAudio")) && !own.playsSound, "")
+        check("normal_page_is_not_held_up", d["ok"] as? Bool == true && d["handedOff"] == nil && took < 8, "\(Int(took)) s")
     }
 
     /// 13. A screenshot pasted with ⌘V into the note box of "Your turn", the bar above a tab and Pause reaches the AI.
@@ -334,16 +425,17 @@ enum AgentTasksCheck {
         for path in (a["userPictures"] as? [String] ?? []) + (b["userPictures"] as? [String] ?? []) { try? FileManager.default.removeItem(atPath: path) }
     }
 
+    /// How urgent macOS thinks the page's process is: 4 on the low-power cores, much more otherwise.
+    private static func priority(_ pid: pid_t) -> Int {
+        var info = proc_taskinfo()
+        return proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, Int32(MemoryLayout<proc_taskinfo>.size)) > 0 ? Int(info.pti_priority) : -1
+    }
+
     /// 12. Loading gently (QuietLoad): on the low-power cores only while the page loads, back at full speed before anything
     /// reads or presses it, and at once when you look at it or it closes. Alone with `--only-gentle` (about a minute).
     private static func gentleLoads(_ script: String, _ check: (String, Bool, String) -> Void, _ out: URL) async {
         let activity = AgentActivity.shared
         defer { AgentPage.checkHTML = nil; QuietLoad.checkForced = nil }
-        /// How urgent macOS thinks the page's process is: 4 on the low-power cores, much more otherwise.
-        func priority(_ pid: pid_t) -> Int {
-            var info = proc_taskinfo()
-            return proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, Int32(MemoryLayout<proc_taskinfo>.size)) > 0 ? Int(info.pti_priority) : -1
-        }
         // Works hard after it says it finished loading, and only then shows its text, like YouTube does.
         // (No timers: WebKit holds those back on a page nobody sees.)
         func heavy(_ rounds: Int) -> String { "<title>Heavy</title><body><p>empty</p><script>const work = ms => { const t = performance.now(); let x = 0; while (performance.now() - t < ms) x += Math.sqrt(x + 1); }; let n = 0; const next = new MessageChannel(); next.port1.onmessage = () => { work(150); if (++n < \(rounds)) next.port2.postMessage(0); else document.body.innerHTML = '<button id=b onclick=\"if (event.isTrusted) this.textContent = 1\">All there</button>'; }; onload = () => next.port2.postMessage(0)</script></body>" }
@@ -363,6 +455,26 @@ enum AgentTasksCheck {
                 try? await Task.sleep(for: .milliseconds(25))
             }
             return (nil, pid, lowest)
+        }
+        // While energy is saved everywhere (`--energy-saving`) a page with a fixed amount of work must still be whole: it gets full
+        // speed after 8 s. And when macOS keeps it slow all the same (it does while the screen is locked), it is waited for longer.
+        if CommandLine.arguments.contains("--energy-saving") {
+            func much(_ rounds: Int) -> String { "<title>Much</title><body><p>empty</p><script>const work = () => { let x = 0; for (let i = 0; i < 1e8; i++) x += Math.sqrt(x + i); return x; }; let n = 0; const next = new MessageChannel(); next.port1.onmessage = () => { work(); if (++n < \(rounds)) next.port2.postMessage(0); else document.body.innerHTML = '<p>All there</p>'; }; onload = () => next.port2.postMessage(0)</script></body>" }
+            let locked = (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool == true
+            for held in locked ? [true] : [false, true] {
+                AgentPage.checkHTML = held ? heavy(120) : much(10)
+                let from = Date()
+                let asked = read()
+                let slow = await watch { page, _, now in page.quiet != nil && now == 4 }
+                let hold = Task { @MainActor in while held, !Task.isCancelled { setpriority(PRIO_DARWIN_PROCESS, id_t(slow.pid), PRIO_DARWIN_BG); try? await Task.sleep(for: .milliseconds(20)) } }
+                var at = 0.0
+                if !held, await watch({ _, _, now in now > 4 }).page != nil { at = Date().timeIntervalSince(from) }
+                let m = await asked.1()
+                hold.cancel()
+                check(held ? "a_page_macos_keeps_slow_is_whole" : "a_slow_page_is_whole_while_saving", slow.page != nil && (held || at > 0) && m["text"] as? String == "All there",
+                      String(format: "full speed after %.1f s, answer after %.1f s: ", at, Date().timeIntervalSince(from)) + "\(m["text"] ?? m["error"] ?? "none")")
+            }
+            return
         }
         AgentPage.checkHTML = heavy(12)
 
@@ -484,6 +596,21 @@ enum AgentTasksCheck {
         check("a_real_wait_still_works", later.answer["ok"] as? Bool == true && later.seconds > 9, "\(Int(later.seconds)) s")
         let usual = await usualAsk
         check("usual_limit_is_45_seconds", error(usual.answer).contains("45 seconds") && usual.seconds > 44 && usual.seconds < 75, "\(Int(usual.seconds)) s")
+    }
+
+    /// A read waits in line while Frequency used a lot of energy, then opens by itself. A page you have to do something on
+    /// doesn't wait, and neither does a read that clicks, types or may send. Alone with `--only-holding --energy-full` (a bit over a minute).
+    private static func holding(_ script: String, _ check: (String, Bool, String) -> Void) async {
+        let from = Date()
+        async let readAsk = ask(script, ["read", "--site", "web", "--url", "https://example.com/"]).1()
+        let yours = ask(script, ["handoff", "--site", "profile4", "--url", "https://example.com/", "--message", "check", "--wait", "4"])
+        let page = await yours.1(), quick = Date().timeIntervalSince(from)
+        check("a_page_for_you_opens_at_once", quick < 30 && (page["text"] as? String ?? "").contains("documentation examples"), "\(Int(quick)) s \(page["error"] ?? "")")
+        let pressing = await ask(script, ["read", "--site", "web", "--url", "https://example.com/", "--click", "js:document.body.click()"]).1()
+        let pressTook = Date().timeIntervalSince(from) - quick
+        check("a_read_that_presses_does_not_wait", pressing["ok"] as? Bool == true && pressTook < 30, "\(Int(pressTook)) s \(pressing["error"] ?? "")")
+        let read = await readAsk, took = Date().timeIntervalSince(from)
+        check("a_read_waits_and_then_works", read["ok"] as? Bool == true && took >= EnergyForecast.longestHold - 2 && took < EnergyForecast.longestHold + 30, "\(Int(took)) s ok=\(read["ok"] ?? "none")")
     }
 
     /// 7. One kind of click and typing everywhere: a step is a real click too, and text goes in as real key input.
@@ -698,4 +825,11 @@ enum AgentTasksCheck {
             win.close()
         }
     }
+}
+
+/// Promises a file that is never written.
+private final class NoFile: NSObject, NSFilePromiseProviderDelegate {
+    static let shared = NoFile()
+    func filePromiseProvider(_ p: NSFilePromiseProvider, fileNameForType type: String) -> String { "made up" }
+    func filePromiseProvider(_ p: NSFilePromiseProvider, writePromiseTo url: URL, completionHandler: @escaping (Error?) -> Void) { completionHandler(CocoaError(.fileNoSuchFile)) }
 }

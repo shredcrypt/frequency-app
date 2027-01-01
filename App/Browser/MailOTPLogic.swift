@@ -300,7 +300,7 @@ enum MailOTPLogic {
     ]
 
     /// Normalizes a host or URL into its registrable domain (eTLD+1), e.g. `accounts.stripe.com` -> `stripe.com`.
-    private static func registrableDomain(fromHostOrURL raw: String) -> String? {
+    static func registrableDomain(fromHostOrURL raw: String) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return nil }
         let host: String

@@ -46,6 +46,9 @@ final class AgentDesk {
     private var legacyFlushTimer: Timer?
     private var scanScheduled = false
     private var queue: [Ask] = []
+    /// Reads that wait until Frequency used less energy.
+    private var held: Set<String> = []
+    private var lookingAgain = false
     private var runs: [AgentRun] = []
     /// Test app only: runs a check started itself.
     var checkRuns: [AgentRun] = []
@@ -301,6 +304,16 @@ final class AgentDesk {
         }
     }
 
+    private func lookAgainSoon() {
+        guard !lookingAgain else { return }
+        lookingAgain = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(2))
+            self.lookingAgain = false
+            self.startWaiting()
+        }
+    }
+
     /// Starts whatever may start now, in the order it was asked.
     private func startWaiting() {
         var i = 0
@@ -308,6 +321,7 @@ final class AgentDesk {
             let ask = queue[i]
             if AgentRun.callerGone(ask.job, legacy: ask.legacy, since: ask.at) {
                 queue.remove(at: i)
+                held.remove(ask.job.id)
                 try? FileManager.default.removeItem(at: Self.stateFile(ask.job.id))
                 AppLog.write("agent: dropped an ask nobody is waiting for any more")
                 continue
@@ -323,7 +337,15 @@ final class AgentDesk {
             let laneBusy = AgentJob.runsAlone(ask.job.site) && runs.contains { $0.target.lane == ask.target.lane }
             let room = active < AgentRules.current.pages || AgentActivity.shared.pauses[ask.target.lane] != nil
             guard room, !laneBusy else { i += 1; continue }
+            // Reads that only look wait while Frequency is close to macOS's "Using Significant Energy" list (EnergyBudget).
+            if !ask.legacy, AgentJob.onlyLooks(ask.job), EnergyBudget.shared.holds(waited: Date().timeIntervalSince(ask.at)) {
+                if held.insert(ask.job.id).inserted { AppLog.write("energy: a background read waits its turn, \(Int(EnergyForecast.longestHold)) s at most") }
+                lookAgainSoon()
+                i += 1
+                continue
+            }
             queue.remove(at: i)
+            held.remove(ask.job.id)
             let run = AgentRun(job: ask.job, target: ask.target, legacy: ask.legacy, asked: ask.at)
             runs.append(run)
             Task { @MainActor in

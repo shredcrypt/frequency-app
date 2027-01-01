@@ -40,7 +40,8 @@ final class AgentPage: NSObject {
 
     /// likeATab: built with everything a browser tab's page has, so it can become one as it is.
     /// gently: on the low-power cores until the page has drawn itself (QuietLoad).
-    func load(_ url: URL, for run: AgentRun, store: WKWebsiteDataStore, timeout: TimeInterval, likeATab: Bool = false, isolatedTunnel: Bool = false, gently: Bool = false) async throws {
+    /// mayBeSlow: a plain read, so EnergyBudget may slow it too. Anything that sends or waits for you never is.
+    func load(_ url: URL, for run: AgentRun, store: WKWebsiteDataStore, timeout: TimeInterval, likeATab: Bool = false, isolatedTunnel: Bool = false, gently: Bool = false, mayBeSlow: Bool = false) async throws {
         let cfg = WKWebViewConfiguration()
         cfg.websiteDataStore = store
         cfg.mediaTypesRequiringUserActionForPlayback = .all
@@ -58,6 +59,7 @@ final class AgentPage: NSObject {
         func blank() -> FrequencyWebView {
             let w = FrequencyWebView(frame: NSRect(x: 0, y: 0, width: 1100, height: 800), configuration: cfg)
             w.customUserAgent = SafariIdentity.userAgent
+            w.use = mayBeSlow ? .taskReads : .taskActs
             return w
         }
         var web = blank()
@@ -106,10 +108,10 @@ final class AgentPage: NSObject {
         web.uiDelegate = run
         let gentle = gently && viewer == nil ? QuietLoad(web) : nil
         quiet = gentle
-        if gentle == nil { QuietLoad.noteFastLoad() }
+        if gentle == nil { QuietLoad.noteFastLoad(); web.loadsAtFullSpeed = true }
         // The gentle seconds are on top: a page never has less time to load than it had before.
         let timeout = timeout + (gentle == nil ? 0 : QuietLoad.most)
-        defer { endQuiet("the load was over") }
+        defer { endQuiet("the load was over"); web.loadsAtFullSpeed = false }
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             // Stored before the load, so a fast page cannot finish first.
             run.beginLoad(cont, timeout: timeout)
@@ -534,10 +536,15 @@ final class AgentPage: NSObject {
         return view
     }
 
+    /// The task is about to click, type or run a script here, or someone has to do something on this page: it is never
+    /// slowed from here on, so what it sends is sent as fast as ever, however long that takes.
+    func acts() { (web as? FrequencyWebView)?.use = .taskActs }
+
     /// Stops using a page that is now a tab. The tab and its page stay exactly as they are.
     func letGo() {
         guard adopted else { return }
         adopted = false
+        (web as? FrequencyWebView)?.use = .yours
         web = nil
         viewer = nil
         run?.task.setPage(nil)

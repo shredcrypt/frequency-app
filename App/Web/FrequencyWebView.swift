@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 import WebKit
 
 /// A web view that keeps the Mac quiet about keys the page didn't use.
@@ -13,6 +14,78 @@ class FrequencyWebView: MediaLockWebView {
     private static let maxHanded = 32
     private static let handAge: TimeInterval = 2
     private var drawsPageBackground = true
+    /// While energy is being saved (EnergyBudget), this page still has full speed until then.
+    var hurryUntil: TimeInterval = 0
+    enum Use { case yours, taskReads, taskActs }
+    /// Whose page this is: yours, or a background task's that reads, or one that clicks, types, sends or waits for you.
+    var use = Use.yours { didSet { EnergyBudget.shared.pagesChanged() } }
+    /// A background task's page is still loading and its gentle start (QuietLoad) is over, or it had none.
+    var loadsAtFullSpeed = false { didSet { if loadsAtFullSpeed != oldValue { EnergyBudget.shared.pagesChanged() } } }
+    /// The page this tab was opened from: a sign-in step in a new tab belongs to the same "Your turn".
+    weak var openedBy: FrequencyWebView?
+    var isForTaskThatActs: Bool { use == .taskActs || openedBy?.isForTaskThatActs == true }
+
+    /// You gave this page a file, so it may be sending it: until it goes to another site, or until then.
+    private var sendsUntil: TimeInterval = 0
+    private var sendsFrom: String?
+    private var site: String? { url.flatMap { MailOTPLogic.registrableDomain(fromHostOrURL: $0.absoluteString) ?? $0.host } }
+    func getsFile(bytes: Int) {
+        sendsUntil = max(sendsUntil, ProcessInfo.processInfo.systemUptime + EnergyForecast.fileTime(bytes: bytes))
+        sendsFrom = site
+        EnergyBudget.shared.pagesChanged()
+    }
+    func sendsFile(at now: TimeInterval) -> Bool { sendsUntil > now && site == sendsFrom }
+
+    /// Files or pictures that were dropped or pasted. Nothing else counts.
+    func getsFile(from board: NSPasteboard) {
+        let files = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        let promises = board.readObjects(forClasses: [NSFilePromiseReceiver.self]) as? [NSFilePromiseReceiver] ?? []
+        if !files.isEmpty {
+            getsFile(bytes: Self.size(of: files))
+        } else if !promises.isEmpty {
+            // Photos, Mail and others hand over the file itself only after the drop, so its size isn't known yet.
+            let pictures = promises.allSatisfy { !$0.fileTypes.isEmpty && $0.fileTypes.allSatisfy(Self.isPicture) }
+            getsFile(bytes: pictures ? promises.count * EnergyForecast.bigFile / 4 : EnergyForecast.bigFile)
+        } else if board.canReadObject(forClasses: [NSImage.self]) {
+            getsFile(bytes: 0)
+        }
+    }
+    /// A promise names its type either way: "public.jpeg" or "jpg".
+    private static func isPicture(_ type: String) -> Bool { (UTType(type) ?? UTType(filenameExtension: type))?.conforms(to: .image) == true }
+    /// A folder has no size of its own: it counts as big.
+    static func size(of files: [URL]) -> Int {
+        files.reduce(0) { all, file in
+            let it = try? file.resourceValues(forKeys: [.fileSizeKey, .isDirectoryKey])
+            return all + (it?.isDirectory == true ? EnergyForecast.bigFile : it?.fileSize ?? EnergyForecast.bigFile)
+        }
+    }
+
+    /// ⌘V, Edit ▸ Paste and Paste in a page's own menu all go through a menu, just before the page gets the clipboard.
+    private static let pasteWatch: Any = NotificationCenter.default.addObserver(
+        forName: NSMenu.willSendActionNotification, object: nil, queue: nil) { note in
+            MainActor.assumeIsolated {
+                guard let item = note.userInfo?["MenuItem"] as? NSMenuItem else { return }
+                pasted(item, into: NSApp.keyWindow?.firstResponder as? FrequencyWebView, from: .general)
+            }
+        }
+    static func pasted(_ item: NSMenuItem, into page: FrequencyWebView?, from board: NSPasteboard) {
+        guard let page, item.action == #selector(NSText.paste(_:)) || item.identifier?.rawValue == "WKMenuItemIdentifierPaste" else { return }
+        page.getsFile(from: board)
+        EnergyBudget.shared.hurry(page)
+    }
+
+    /// Never slowed: calls (it would be heard and seen), a page you gave a file, a background task's page that clicks, types, sends
+    /// or waits for you, and every Instagram page (they also send what you queued). A text you send yourself in one of your own
+    /// tabs isn't here: it gets the second at full speed that every click and key gets.
+    var needsFullSpeed: Bool {
+        cameraCaptureState != .none || microphoneCaptureState != .none || isForTaskThatActs || loadsAtFullSpeed
+            || sendsFile(at: ProcessInfo.processInfo.systemUptime) || AgentJob.isInstagram(url?.absoluteString ?? "")
+    }
+
+    /// Sound comes out of it right now, as WebKit sees it. Its own name for that, so without it the answer is no.
+    var playsSound: Bool {
+        responds(to: NSSelectorFromString("_isPlayingAudio")) && value(forKey: "_isPlayingAudio") as? Bool == true
+    }
 
     /// `#212121` in dark mode so waking a RAM-freed tab or loading a new page never flashes white.
     static let darkSurfaceNSColor = NSColor(srgbRed: 0x21 / 255.0, green: 0x21 / 255.0, blue: 0x21 / 255.0, alpha: 1.0)
@@ -23,6 +96,7 @@ class FrequencyWebView: MediaLockWebView {
 
     override init(frame: CGRect, configuration: WKWebViewConfiguration) {
         TypingQuiet.quietWebPages()
+        _ = Self.pasteWatch
         TypingQuiet.silence(configuration) // WebKit copies the settings here: change them first
         super.init(frame: frame, configuration: configuration)
         TypingQuiet.silence(self)
@@ -30,6 +104,8 @@ class FrequencyWebView: MediaLockWebView {
         // its own tunnel must not have that way around it.
         if !configuration.websiteDataStore.proxyConfigurations.isEmpty { allowsLinkPreview = false }
         configureDarkSafeSurface()
+        EnergyBudget.shared.add(self)
+        watchLoads()
     }
 
     required init?(coder: NSCoder) {
@@ -37,6 +113,8 @@ class FrequencyWebView: MediaLockWebView {
         super.init(coder: coder)
         TypingQuiet.silence(self)
         configureDarkSafeSurface()
+        EnergyBudget.shared.add(self)
+        watchLoads()
     }
 
     override func viewDidChangeEffectiveAppearance() {
@@ -137,17 +215,64 @@ class FrequencyWebView: MediaLockWebView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if window != nil { EnergyBudget.shared.hurry(self) }
         if window != nil, mediaLocked || lockCheck != nil { unlockMedia("page shown") }
     }
 
     /// Shown again without changing windows (its pane was only hidden).
     override func viewDidUnhide() {
         super.viewDidUnhide()
+        EnergyBudget.shared.hurry(self)
         if window != nil, mediaLocked || lockCheck != nil { unlockMedia("page shown") }
+    }
+
+    @discardableResult
+    override func reload() -> WKNavigation? {
+        EnergyBudget.shared.hurry(self)
+        return super.reload()
+    }
+
+    @discardableResult
+    override func goBack() -> WKNavigation? {
+        EnergyBudget.shared.hurry(self)
+        return super.goBack()
+    }
+
+    @discardableResult
+    override func goForward() -> WKNavigation? {
+        EnergyBudget.shared.hurry(self)
+        return super.goForward()
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        dropped(sender.draggingPasteboard, from: sender.draggingSource)
+        return super.performDragOperation(sender)
+    }
+
+    /// Something moved around inside the page (a card on a board, a picture in a list) is no new file.
+    func dropped(_ board: NSPasteboard, from source: Any?) {
+        if let view = source as? NSView, view.isDescendant(of: self) { return }
+        getsFile(from: board)
+    }
+
+    /// Every way a page starts to load, also the ones only WebKit sees: a swipe back, Reload in the page's own menu.
+    private var loadWatch: NSKeyValueObservation?
+    private func watchLoads() {
+        loadWatch = observe(\.isLoading, options: [.new]) { page, change in
+            guard change.newValue == true else { return }
+            MainActor.assumeIsolated { EnergyBudget.shared.hurry(page) }
+        }
+    }
+
+    @discardableResult
+    override func load(_ request: URLRequest) -> WKNavigation? {
+        EnergyBudget.shared.hurry(self)
+        return super.load(request)
     }
 
     override func mouseDown(with event: NSEvent) {
         if mediaLocked { unlockMedia("click") }
+        EnergyBudget.shared.hurry(self)
         super.mouseDown(with: event)
     }
 
@@ -166,6 +291,7 @@ class FrequencyWebView: MediaLockWebView {
 
     override func keyDown(with event: NSEvent) {
         if mediaLocked { unlockMedia("key") }
+        EnergyBudget.shared.hurry(self)
         if let index = handed.firstIndex(where: { Self.same($0, event) }) {
             handed.remove(at: index)
             return

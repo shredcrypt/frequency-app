@@ -57,6 +57,13 @@ go test -tags "libsqlite3 sqlite_fts5" ./internal/...
 - **Checks in the test app** (off screen, made-up data): `scripts/run-check.sh "<flags>" "<log name>" <seconds>`, for example
   `scripts/run-check.sh "--check-box-top /tmp/box" "check box-top" 90`. Others: `--check-chat-open <folder>`,
   `--check-chrome-import <a folder laid out like Chrome's>`.
+- **"Using Significant Energy" (battery menu).** macOS lists an app that uses over 60 joules in two minutes, its web pages included.
+  `EnergyMeter` reads that number, `EnergyForecast` (every limit is there) looks two minutes ahead, and `EnergyBudget` puts web pages on the
+  low-power cores in steps: pages of background reads, then new reads wait in line (60 s at most), then your own tabs, with a second of full
+  speed for a click, key, load or tab switch. `FrequencyWebView.needsFullSpeed` lists what is never slowed. The app itself, drawing and
+  downloads can't be slowed, so minutes of non-stop heavy browsing can still reach the line. The price while it saves: a tab switch takes 0.4 s
+  instead of 0.2. Check (screen on, over two minutes): `scripts/run-check.sh "--check-browse-energy --spree --seconds=135 --energy-budget" "check browse-energy" 200`.
+  Other checks run without the budget.
 
 ## Map
 

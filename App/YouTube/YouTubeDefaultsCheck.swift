@@ -118,7 +118,11 @@ enum YouTubeQueueCheck {
     }
 
     private static func window() -> NSWindow {
-        for w in NSApp.windows { w.setFrameOrigin(NSPoint(x: -40_000, y: -40_000)); w.orderOut(nil) }
+        for w in NSApp.windows {
+            w.setFrameOrigin(NSPoint(x: -40_000, y: -40_000)); w.orderOut(nil)
+            // Two main windows would show the same tab, and whichever draws last takes the page.
+            if w.styleMask.contains(.titled) { w.contentView = NSView() }
+        }
         let win = NSWindow(contentRect: NSRect(x: -40_000, y: -40_000, width: 1280, height: 800),
                            styleMask: [.titled, .resizable], backing: .buffered, defer: false)
         win.isReleasedWhenClosed = false
@@ -269,7 +273,12 @@ enum YouTubeQueueCheck {
                         }
                         check("layout_\(cinema ? "cinema" : "16x9")_\(queue ? "queue" : "plain")_\(theater ? "wide" : "normal")_\(Int(width))", right,
                               "page=\(read["wide"] ?? "-") over=\(read["over"] ?? "-") under=\(read["under"] ?? "-") queue=\(read["queue"] ?? "-") theater=\(read["theater"] ?? "-") cinema=\(read["cinema"] ?? "-") on_screen=\(AppModel.shared.filter == .webPage(tab))")
-                        if !right { AppLog.write("check youtube-defaults: queue_boxes \((read["boxes"] as? [String])?.joined(separator: " | ") ?? raw)") }
+                        if !right {
+                            AppLog.write("check youtube-defaults: queue_boxes \((read["boxes"] as? [String])?.joined(separator: " | ") ?? raw)")
+                            let view = player?.view
+                            let drawn = (try? await view?.callAsyncJavaScript("return await Promise.race([new Promise(r => requestAnimationFrame(() => r('yes'))), new Promise(r => setTimeout(() => r('no'), 1000))]) + ', hidden=' + document.hidden + ', inner=' + innerWidth + ', queue=' + !!document.querySelector('ytd-playlist-panel-renderer#playlist')?.data", contentWorld: .page)) as? String
+                            AppLog.write("check youtube-defaults: queue_page draws=\(drawn ?? "unreadable") view=\(Int(view?.frame.width ?? 0)) in_window=\(view?.window === win) other=\(view?.window.map { "\(type(of: $0)) \($0.title)" } ?? "none") covered=\(!win.occlusionState.contains(.visible))")
+                        }
                     }
                 }
             }

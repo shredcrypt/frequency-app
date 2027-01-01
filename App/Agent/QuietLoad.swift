@@ -14,6 +14,8 @@ final class QuietLoad {
     static let most: TimeInterval = 8
     /// A page that is still drawing by then is read as it is. (Its last seconds are at full speed.)
     static let longestWait: TimeInterval = 12
+    /// While the screen is locked macOS keeps a page nobody sees on the slow cores whatever it is asked. Such a page gets this long.
+    static let longestSlowWait: TimeInterval = 25
 
     /// When pages loaded at full speed in the last two minutes. macOS's own score is up to a minute old, so a quick
     /// row of pages would be over before it shows. Tidied when the next page loads; no timer.
@@ -25,13 +27,13 @@ final class QuietLoad {
     static var checkForced: Bool? = CommandLine.arguments.contains("--gentle-loads=on") ? true
         : CommandLine.arguments.contains("--gentle-loads=off") ? false : nil
 
-    private weak var web: WKWebView?
+    private weak var web: FrequencyWebView?
     private var slowed: Set<pid_t> = []
     private let began = Date()
     private var limit: Task<Void, Never>?
     private(set) var over = false
 
-    init(_ web: WKWebView) {
+    init(_ web: FrequencyWebView) {
         self.web = web
         slowDown()
         limit = Task { [weak self] in
@@ -44,7 +46,7 @@ final class QuietLoad {
     func slowDown() {
         if AgentJob.isInstagram(web?.url?.absoluteString ?? "") { return end("it went to Instagram") }
         guard !over, let pid = Self.process(of: web), !slowed.contains(pid) else { return }
-        if setpriority(PRIO_DARWIN_PROCESS, id_t(pid), PRIO_DARWIN_BG) == 0 { slowed.insert(pid) }
+        if PageSpeed.slowDown(pid, for: .loading) { slowed.insert(pid) }
         else { AppLog.write("energy: this page loads at full speed (macOS said no: \(errno))") }
     }
 
@@ -55,24 +57,40 @@ final class QuietLoad {
     /// end this wait: the answer must be the same. `here`: the page is still this task's own.
     func settle(while here: () -> Bool) async {
         var calm = 0
-        while here(), !Task.isCancelled, calm < 2, Date().timeIntervalSince(began) < Self.longestWait, let pid = Self.process(of: web), let before = Self.busySeconds(pid) {
+        while here(), !Task.isCancelled, calm < 2, let pid = Self.process(of: web),
+              Date().timeIntervalSince(began) < (Self.isSlow(pid) ? Self.longestSlowWait : Self.longestWait), let before = Self.busySeconds(pid) {
             let from = ContinuousClock.now
             try? await Task.sleep(for: .milliseconds(200))
             guard Self.process(of: web) == pid, let after = Self.busySeconds(pid) else { calm = 0; continue }
             let passed = Double((ContinuousClock.now - from) / .milliseconds(1)) / 1000
-            calm = (after - before) / passed < 0.2 ? calm + 1 : 0
+            // macOS counts the time a thread waits for its turn only once it gets one, so also ask whether one is waiting now.
+            calm = (after - before) / passed < 0.2 && !Self.hasWork(pid) ? calm + 1 : 0
         }
-        end("the page was ready")
+        end("the page was ready", ready: true)
     }
 
     /// How long a process has had something to do so far: running, or waiting for a processor to be free.
-    private static func busySeconds(_ pid: pid_t) -> Double? {
+    private static func busySeconds(_ pid: pid_t) -> Double? { times(pid).map { max($0.ready, $0.ran) } }
+
+    /// Whether any of its threads runs or waits for its turn right now.
+    private static func hasWork(_ pid: pid_t) -> Bool { taskInfo(pid).map { $0.pti_numrunning > 0 } ?? false }
+
+    /// Whether macOS runs it on the low-power cores now, for us or for its own reasons: priority 4, and 31 otherwise.
+    private static func isSlow(_ pid: pid_t) -> Bool { taskInfo(pid).map { $0.pti_priority <= 4 } ?? false }
+
+    private static func taskInfo(_ pid: pid_t) -> proc_taskinfo? {
+        var info = proc_taskinfo()
+        return proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, Int32(MemoryLayout<proc_taskinfo>.size)) > 0 ? info : nil
+    }
+
+    /// `ran`: seconds of work so far. `ready`: the same plus the seconds it waited for a processor.
+    static func times(_ pid: pid_t) -> (ran: Double, ready: Double)? {
         var info = rusage_info_v4()
         let ok = withUnsafeMutablePointer(to: &info) {
             $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
         }
         guard ok == 0 else { return nil }
-        return Double(max(info.ri_runnable_time, info.ri_user_time + info.ri_system_time)) * tick
+        return (Double(info.ri_user_time + info.ri_system_time) * tick, Double(info.ri_runnable_time) * tick)
     }
     private static let tick: Double = {
         var base = mach_timebase_info_data_t()
@@ -81,16 +99,21 @@ final class QuietLoad {
     }()
 
     /// Full speed again. Always called before the page goes away: macOS can keep its process for another page.
-    func end(_ why: String) {
+    func end(_ why: String, ready: Bool = false) {
         guard !over else { return }
         over = true
         limit?.cancel()
-        for pid in slowed { setpriority(PRIO_DARWIN_PROCESS, id_t(pid), 0) }
+        // Not drawn yet: EnergyBudget must not keep it slow either, or it would be read before it is whole.
+        if !ready { web?.loadsAtFullSpeed = true }
+        for pid in slowed { PageSpeed.fullSpeed(pid, for: .loading) }
         AppLog.write("energy: gentle load ended after \(String(format: "%.1f", Date().timeIntervalSince(began))) s, \(why)")
     }
 
+    /// WebKit's own name for it, so a new macOS may not have it.
+    static func canFindProcess(of web: WKWebView) -> Bool { web.responds(to: NSSelectorFromString("_webProcessIdentifier")) }
+
     static func process(of web: WKWebView?) -> pid_t? {
-        guard let web, web.responds(to: NSSelectorFromString("_webProcessIdentifier")),
+        guard let web, canFindProcess(of: web),
               let pid = (web.value(forKey: "_webProcessIdentifier") as? NSNumber)?.int32Value, pid > 0 else { return nil }
         return pid
     }
@@ -105,6 +128,7 @@ final class QuietLoad {
             AppLog.write("energy: as if charging, fastLoads=\(recentFastLoads) gentle=\(gentle)")
             return gentle
         }
+        if EnergyBudget.shared.savesOnTasks { AppLog.write("energy: saving already, so this page loads gently"); return true }
         let low = ProcessInfo.processInfo.isLowPowerModeEnabled
         let bundle = AppHome.bundleID
         let score = await Task.detached(priority: .utility) { EnergyScore.now(bundle) }.value

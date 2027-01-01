@@ -29,6 +29,7 @@ final class PopupWindows: NSObject, WKUIDelegate, WKNavigationDelegate, NSWindow
         let popup = FrequencyWebView(frame: NSRect(x: 0, y: 0, width: size.width, height: size.height),
                                      configuration: configuration)
         popup.customUserAgent = webView.customUserAgent
+        popup.use = (webView as? FrequencyWebView)?.use ?? .yours
         // Without this a page that can't load (offline, refused, crashed) is just an empty dark box.
         popup.navigationDelegate = self
         WebZoom.configure(popup, key: nil) // sign-in pop-ups keep their own zoom while open

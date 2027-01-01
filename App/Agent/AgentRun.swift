@@ -325,7 +325,7 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
             let gently = AgentJob.mayLoadGently(job) ? await QuietLoad.wanted() : false
             try await gate()
             do {
-                try await hidden.load(url, for: self, store: store, timeout: TimeInterval(job.seconds), likeATab: AgentJob.hasOwnTabs(job.site), isolatedTunnel: target.isolatedTunnel, gently: gently)
+                try await hidden.load(url, for: self, store: store, timeout: TimeInterval(job.seconds), likeATab: AgentJob.hasOwnTabs(job.site), isolatedTunnel: target.isolatedTunnel, gently: gently, mayBeSlow: AgentJob.mayLoadGently(job))
             } catch AgentPageError.timedOut where AgentJob.hasOwnTabs(job.site) || job.op == "handoff" {
                 // Some sign-in pages never report "finished". What has been drawn is still usable.
                 AppLog.write("agent: the page didn't finish loading; carrying on with what it shows")
@@ -338,15 +338,20 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
             // a few seconds; one that hasn't after 12 wants a click. A handoff shows the page to the person right away.
             let challengeEnd = Date().addingTimeInterval(TimeInterval(min(job.seconds, 12)))
             var waited = false
+            // The site's check works in the page meanwhile, and may judge it by how fast it answers: full speed until it is over.
+            let checked = hidden.web as? FrequencyWebView
+            defer { if waited { checked?.loadsAtFullSpeed = false } }
             while job.op != "handoff", Date() < challengeEnd, AgentJob.isBotCheck(title: (try? await hidden.title()) ?? "") {
                 if !waited { task.update("\(label) · waiting for the site's bot check…") }
                 waited = true
+                checked?.loadsAtFullSpeed = true
                 try await Task.sleep(for: .seconds(1))
             }
             if waited {
                 let still = AgentJob.isBotCheck(title: (try? await hidden.title()) ?? "")
                 AppLog.write("agent: site bot check \(still ? "still showing" : "passed") host=\(url.host ?? "")")
                 if !still { try await Task.sleep(for: .seconds(2)) }
+                checked?.loadsAtFullSpeed = false
             }
             if job.op == "handoff" {
                 let message = job.message.isEmpty ? "Finish this step on \(url.host ?? "this page"), then press Done." : job.message
@@ -398,6 +403,7 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
             }
             for step in job.steps {
                 try mayPress(hidden)
+                hidden.acts()
                 task.update("\(label) · \(step)")
                 if let reason = try await hidden.click(step, until: Date().addingTimeInterval(12)) {
                     if let why = try await stoppedByCheck() { return (why, nil) }
@@ -414,6 +420,7 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
             pendingFiles = job.files.map { URL(fileURLWithPath: $0) }
             defer { pendingFiles = [] }
             for target in job.clicks {
+                if AgentJob.presses(target) { hidden.acts() }
                 // Steps between clicks: "wait:TEXT" (page text appears), "until:JS" (expression turns true,
                 // e.g. an upload finishing; both up to AgentJob.stepLimit), "js:JS" (run once, result returned).
                 if let step = AgentJob.pseudoStep(target) {
@@ -541,6 +548,7 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
                 text = try await hidden.text()
             } else {
                 try mayPress(hidden)
+                if AgentJob.scriptMaySend(job.script) { hidden.acts() }
                 text = try await hidden.script(job.script)
             }
             let title = (try? await hidden.title()) ?? ""
@@ -642,6 +650,7 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
                          inTab: Bool = false, site: String = "profile3", url: URL,
                          passed: (@MainActor () async -> Bool)? = nil) async -> (outcome: AgentHandoff.Outcome, note: AgentNote) {
         let handoff = AgentHandoff(message: message)
+        hidden.acts()
         let wasOpen = AgentWindowController.shared.isOpen
         let mainWindowUp = NSApp.windows.contains { PageLayerRepair.isMainBrowserWindow($0) && $0.isVisible && !$0.isMiniaturized && $0.canBecomeMain }
         var tab = ""

@@ -24,6 +24,23 @@ final class AgentJobTests: XCTestCase {
         XCTAssertFalse(may(#"{"id":"a","op":"handoff","site":"web","url":"https://example.com/"}"#))
     }
 
+    /// Only a read that can't send anything may wait in line to save energy.
+    func testOnlyReadsThatLookMayWait() {
+        func may(_ more: String) -> Bool {
+            guard case .success(let job) = AgentJob.parse(Data(#"{"id":"a","op":"read","site":"profile2","url":"https://x.com/"\#(more)}"#.utf8)) else { XCTFail("not parsed: \(more)"); return false }
+            return AgentJob.onlyLooks(job)
+        }
+        XCTAssertTrue(may(""))
+        XCTAssertTrue(may(#","clicks":["wait:Posts","until:document.body.innerText.length > 9","js:scrollBy(0, 2000)"]"#))
+        XCTAssertTrue(may(#","script":"document.title""#))
+        for acts in [#","clicks":["Post"]"#, #","clicks":["wait:Posts","type:#box|hello"]"#, #","clicks":["js:document.querySelector('#send').click()"]"#,
+                     #","clicks":["until:(document.forms[0].requestSubmit(), true)"]"#, #","steps":["Statistics"]"#, #","script":"fetch('/post')""#] {
+            XCTAssertFalse(may(acts), acts)
+        }
+        guard case .success(let handoff) = AgentJob.parse(Data(#"{"id":"a","op":"handoff","site":"web","url":"https://example.com/"}"#.utf8)) else { return XCTFail() }
+        XCTAssertFalse(AgentJob.onlyLooks(handoff))
+    }
+
     func testPingAndAccountsParse() {
         let ping = AgentJob.parse(Data(#"{"id":"a","op":"ping"}"#.utf8))
         guard case .success(let job) = ping else { return XCTFail("\(ping)") }

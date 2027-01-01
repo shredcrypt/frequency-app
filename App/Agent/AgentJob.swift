@@ -340,6 +340,23 @@ enum AgentJob {
         job.op == "read" && job.files.isEmpty && job.site != "instagram" && !isInstagram(job.url)
     }
 
+    /// A read that can't send or change anything, so it may wait in line to save energy (EnergyBudget).
+    static func onlyLooks(_ job: Request) -> Bool {
+        mayLoadGently(job) && job.steps.isEmpty && !job.clicks.contains(where: presses) && !scriptMaySend(job.script)
+    }
+
+    /// A step that clicks or types, or a script that might.
+    static func presses(_ step: String) -> Bool {
+        guard let s = pseudoStep(step) else { return true }
+        return s.kind == "type" || s.kind != "wait" && scriptMaySend(s.body)
+    }
+
+    /// Scripts that only look, scroll or wait use none of these.
+    static func scriptMaySend(_ script: String) -> Bool {
+        ["click", "submit", "dispatchEvent", "execCommand", "fetch", "XMLHttpRequest", "sendBeacon", ".send("]
+            .contains { script.localizedCaseInsensitiveContains($0) }
+    }
+
     /// How long the caller waits before giving up, in seconds (the same sum as scripts/frequency-agent.sh).
     /// Work nobody is waiting for any more must not run later: a late click could post twice.
     static func patience(_ job: Request) -> TimeInterval {

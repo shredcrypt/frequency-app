@@ -197,6 +197,8 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
     var openPopups: [String: WKWebView] { popupViews.compactMapValues(\.view) }
     @ObservationIgnored private var viewToPopup: [ObjectIdentifier: String] = [:]
     private struct WeakWebView { weak var view: WKWebView? }
+    /// New tabs opened by a link on a page of "Your turn": that page, until the tab has its own (`FrequencyWebView.openedBy`).
+    @ObservationIgnored private var taskOpeners: [String: WeakWebView] = [:]
     @ObservationIgnored private var views: [String: WKWebView] = [:]
     @ObservationIgnored private var pools: [String: WKProcessPool] = [:]
     @ObservationIgnored private var lastShownAt: [String: Date] = [:]
@@ -1498,6 +1500,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         v.isInspectable = true
         WebZoom.configure(v, key: "browser:" + id)
         views[id] = v
+        if let from = taskOpeners[id]?.view as? FrequencyWebView { v.openedBy = from }
         pools[id] = pool
         lastShownAt[id] = Date()
         viewToTab[ObjectIdentifier(v)] = id
@@ -1564,6 +1567,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         renderGeneration[id] = 0
         disableAutofillIfSupported(configuration)
         let v = FrequencyWebView(frame: .zero, configuration: configuration)
+        v.openedBy = view(for: owner) as? FrequencyWebView
         register(id: id, view: v, pool: configuration.processPool)
         renderGeneration[id, default: 0] += 1
         started.insert(id)
@@ -2411,6 +2415,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
             let address = url?.absoluteString ?? ""
             let id = newTab(address: address, profile2: isProfile2Page(owner), profile3: isProfile3Page(owner),
                             profile4: isProfile4Page(owner))
+            noteOpener(w, of: id)
             focus(id)
             AppModel.shared.filter = .webPage(id)
             AppLog.write("\(log): a link asked for a new window; opened it as a new page")
@@ -2460,6 +2465,8 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         let popup = FrequencyWebView(frame: NSRect(x: 0, y: 0, width: size.width, height: size.height),
                                      configuration: configuration)
         popup.customUserAgent = w.customUserAgent
+        popup.use = (w as? FrequencyWebView)?.use ?? .yours
+        popup.openedBy = w as? FrequencyWebView
         popup.navigationDelegate = self
         popup.isInspectable = true
         WebZoom.configure(popup, key: nil)
@@ -2481,6 +2488,13 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
         return popup
     }
 
+    private func noteOpener(_ page: WKWebView?, of id: String) {
+        guard let page = page as? FrequencyWebView, page.isForTaskThatActs else { return }
+        taskOpeners = taskOpeners.filter { $0.value.view != nil }
+        taskOpeners[id] = WeakWebView(view: page)
+        (views[id] as? FrequencyWebView)?.openedBy = page
+    }
+
     /// ⌘-click on a link: open it in a new background Frequency page and stay on the current page.
     func openMetaClickedLink(_ href: String, from webView: WKWebView?) {
         guard let address = BrowserSitePolicy.metaClickAddress(href) else { return }
@@ -2489,6 +2503,7 @@ final class BrowserModel: NSObject, WKNavigationDelegate, WKUIDelegate {
                         profile3: opener.map { isProfile3Page($0) } ?? false,
                         profile4: opener.map { isProfile4Page($0) } ?? false)
         guard !id.isEmpty else { return }
+        noteOpener(webView, of: id)
         if let opener, isPrivatePage(opener), let i = tabs.firstIndex(where: { $0.id == id }) {
             tabs[i].privatePage = true
         }
