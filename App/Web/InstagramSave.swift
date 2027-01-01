@@ -55,7 +55,7 @@ final class InstagramSave: NSObject, WKDownloadDelegate {
     static func isShown(for filter: InboxFilter) -> Bool {
         switch filter {
         case .instagram(let id):
-            return InstagramProfiles.shared.isLive(id) && InstagramProfiles.shared.profiles.first(where: { $0.id == id })?.isFansly == false
+            return InstagramProfiles.shared.isLive(id) && InstagramProfiles.shared.profiles.first(where: { $0.id == id })?.site == "instagram"
         case .webPage(let id):
             guard let tab = BrowserModel.shared.tab(for: id), !tab.unloaded else { return false }
             return isInstagram(URL(string: tab.address))

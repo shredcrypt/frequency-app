@@ -170,10 +170,18 @@ enum TunnelAccessState: Equatable {
 /// Pure VPN decision logic shared by the app and unit tests (no AppKit/core process dependencies).
 enum TunnelPolicy {
     static func defaultVPNMode(forSite site: String) -> ProfileVPNMode {
-        site == "fansly" ? .system : .dedicated
+        switch site {
+        case "fansly": return .system
+        case "wechat": return .off
+        default: return .dedicated
+        }
     }
 
-    static func mayUseOwnTunnel(site: String) -> Bool { site != "fansly" }
+    /// Fansly's downloads don't go through its page, and WeChat's page needs no address of its own: neither gets a tunnel.
+    static func mayUseOwnTunnel(site: String) -> Bool { site != "fansly" && site != "wechat" }
+
+    /// What "only with a VPN" means for this site.
+    static func requiredVPNMode(forSite site: String) -> ProfileVPNMode { mayUseOwnTunnel(site: site) ? .dedicated : .system }
 
     static func migratedVPNMode(site: String, requireVPN: Bool, savedMode: ProfileVPNMode?) -> ProfileVPNMode {
         guard requireVPN else { return .off }

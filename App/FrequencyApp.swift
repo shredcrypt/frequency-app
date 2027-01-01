@@ -83,7 +83,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             || args.contains("--check-agent-tasks") || args.contains("--check-popup") || args.contains("--check-video-play") || args.contains("--check-browse-energy") || args.contains("--check-real-video") || args.contains("--check-vpn-isolation")
             || args.contains("--check-update") || args.contains("--check-update-refuse") || args.contains("--check-update-after") || args.contains("--check-update-quit")
             || args.contains("--check-restart") || args.contains("--check-restart-after") || args.contains("--check-quiet-build") || args.contains("--check-github-update")
-            || args.contains("--check-sounds") || args.contains("--check-notifications") || args.contains("--check-chrome-import") || args.contains("--check-instagram-save") {
+            || args.contains("--check-sounds") || args.contains("--check-notifications") || args.contains("--check-chrome-import") || args.contains("--check-instagram-save") || args.contains("--check-wechat") {
             NSApp.setActivationPolicy(.accessory)
         }
         PracticeChats.beforeEngine()
@@ -189,6 +189,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         WebTypingCheck.runIfAsked()
         DownloadRingCheck.runIfAsked()
         InstagramSaveCheck.runIfAsked()
+        WeChatCheck.runIfAsked()
         SendFilesCheck.runIfAsked()
         PhotoBubbleCheck.runIfAsked()
         ChatBottomCheck.runIfAsked()

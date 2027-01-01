@@ -23,7 +23,7 @@ enum StudioSectionMeta {
             group: "Essentials",
             symbol: "person.2.fill",
             gradient: [Color(red: 0.16, green: 0.56, blue: 0.98), Color(red: 0.10, green: 0.39, blue: 0.88)],
-            subtitle: "Manage linked messengers, Instagram & Fansly profiles, and Work vs. Personal routing."
+            subtitle: "Manage linked messengers, Instagram, Fansly & WeChat profiles, and Work vs. Personal routing."
         ),
         StudioSectionDescriptor(
             section: "Mail",

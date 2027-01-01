@@ -610,6 +610,9 @@ struct AccountsSettings: View {
                         Button { model.addWebAccount(site: "fansly") } label: {
                             Label("Fansly", systemImage: "star")
                         }
+                        Button { model.addWebAccount(site: "wechat") } label: {
+                            Label("WeChat", systemImage: "ellipsis.bubble")
+                        }
                     }
                 }
                 if let s = FanvueLogin.shared.status { Text(s).font(.caption).foregroundStyle(.secondary) }

@@ -2,7 +2,7 @@ import SwiftUI
 
 /// Display name, SF Symbol and accent per network. Symbols are generic (no brand logos).
 enum Networks {
-    static let all = ["imessage", "whatsapp", "signal", "telegram", "messenger", "instagram", "linkedin", "fanvue", "fansly", "gmail", "imap"]
+    static let all = ["imessage", "whatsapp", "signal", "telegram", "messenger", "wechat", "instagram", "linkedin", "fanvue", "fansly", "gmail", "imap"]
 
     static func name(_ n: String) -> String {
         switch n {
@@ -11,6 +11,7 @@ enum Networks {
         case "signal": return "Signal"
         case "telegram": return "Telegram"
         case "messenger": return "Messenger"
+        case "wechat": return "WeChat"
         case "instagram": return "Instagram"
         case "linkedin": return "LinkedIn"
         case "fanvue": return "Fanvue"
@@ -32,6 +33,7 @@ enum Networks {
         case "signal": return "lock.shield.fill"
         case "telegram": return "paperplane.fill"
         case "messenger": return "bubble.left.and.bubble.right.fill"
+        case "wechat": return "ellipsis.bubble.fill"
         case "instagram": return "camera.fill"
         case "linkedin": return "briefcase.fill"
         case "fanvue": return "heart.fill"
@@ -52,6 +54,7 @@ enum Networks {
         case "signal": return Color(red: 0.23, green: 0.45, blue: 0.95)
         case "telegram": return Color(red: 0.16, green: 0.63, blue: 0.89)
         case "messenger": return Color(red: 0.45, green: 0.35, blue: 0.98)
+        case "wechat": return Color(red: 0.03, green: 0.76, blue: 0.38)
         case "instagram": return Color(red: 0.86, green: 0.20, blue: 0.50)
         case "linkedin": return Color(red: 0.04, green: 0.40, blue: 0.76)
         case "fanvue": return Color(red: 0.16, green: 0.72, blue: 0.42)

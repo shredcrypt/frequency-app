@@ -63,14 +63,14 @@ enum SettingsIndex {
     // Accounts
     static let accounts = SettingsEntry(section: "Accounts", group: "Connected accounts", title: "Connected accounts",
         help: "Turn each account on or off, and choose Personal or Work.", keywords: "work personal space enable disable")
-    static let profiles = SettingsEntry(section: "Accounts", group: "Browser profiles", title: "Instagram and Fansly profiles",
-        help: "Choose Personal or Work, and which VPN tunnel each profile uses.", keywords: "instagram fansly profile vpn tunnel")
+    static let profiles = SettingsEntry(section: "Accounts", group: "Browser profiles", title: "Instagram, Fansly and WeChat profiles",
+        help: "Choose Personal or Work, and how each profile uses a VPN.", keywords: "instagram fansly wechat weixin profile vpn tunnel")
     static let vpnTunnels = SettingsEntry(section: "Accounts", group: "VPN tunnels", title: "Built-in VPN tunnels",
         help: "Frequency keeps its own encrypted copy of each VPN file on this Mac. The files you import stay where they are unless you move them to the Trash. Each tunnel starts only when its profile wakes and stops shortly after it sleeps. Voice and video calls are off in these tabs, because they could show your Mac's address.",
         keywords: "vpn wireguard proton tunnel proxy ip isolate")
     static let linkApp = SettingsEntry(section: "Accounts", group: "Add an account", title: "Add an account",
-        help: "WhatsApp, Signal and Telegram link with a QR code. Messenger and LinkedIn sign in on their own pages. Email accounts are in the Mail tab.",
-        keywords: "whatsapp signal telegram messenger linkedin instagram fanvue fansly link sign in qr login")
+        help: "WhatsApp, Signal and Telegram link with a QR code. Messenger, LinkedIn and WeChat sign in on their own pages. Email accounts are in the Mail tab.",
+        keywords: "whatsapp signal telegram messenger linkedin instagram fanvue fansly wechat weixin link sign in qr login")
 
     // Mail (MailSetupViews.swift)
     static let mailGoogle = SettingsEntry(section: "Mail", group: "Google setup", title: "Google setup",
@@ -129,7 +129,7 @@ enum SettingsIndex {
     static let addPassword = SettingsEntry(section: "Browser", group: "Website passwords", title: "Add Password…",
         help: "", keywords: "password login")
     static let browserKeepAll = SettingsEntry(section: "Browser", group: "Memory", title: "Keep all browser tabs & profiles loaded",
-        help: "Prevents any browser page, YouTube tab, or Instagram/Fansly profile from unloading on idle or memory pressure.",
+        help: "Prevents any browser page, YouTube tab, or Instagram, Fansly or WeChat profile from unloading on idle or memory pressure.",
         keywords: "keep everything loaded flow mode browser ram")
     static let keepSites = SettingsEntry(section: "Browser", group: "Memory", title: "Sites that stay loaded",
         help: "A site here keeps its page in memory when you leave it. Subdomains are included.", keywords: "keep memory ram cloudflare stay loaded")

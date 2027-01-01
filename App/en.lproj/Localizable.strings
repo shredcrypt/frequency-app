@@ -33,6 +33,7 @@
 "See how much memory each tab is using" = "See how much memory each tab is using";
 "Lock Frequency (⌃⌘L) — Touch ID to open" = "Lock Frequency (⌃⌘L) — Touch ID to open";
 "Rename profile" = "Rename profile";
+"Name" = "Name";
 "Name (e.g. your @handle)" = "Name (e.g. your @handle)";
 "Save" = "Save";
 "Cancel" = "Cancel";
@@ -200,7 +201,7 @@
 
 /* Settings Section Subtitles */
 "A sleeker, faster Frequency built around how you actually message, browse, and run your work." = "A sleeker, faster Frequency built around how you actually message, browse, and run your work.";
-"Manage linked messengers, Instagram & Fansly profiles, and Work vs. Personal routing." = "Manage linked messengers, Instagram & Fansly profiles, and Work vs. Personal routing.";
+"Manage linked messengers, Instagram, Fansly & WeChat profiles, and Work vs. Personal routing." = "Manage linked messengers, Instagram, Fansly & WeChat profiles, and Work vs. Personal routing.";
 "Direct Gmail push sync, IMAP mailboxes, signatures, undo-send timing, and quick replies." = "Direct Gmail push sync, IMAP mailboxes, signatures, undo-send timing, and quick replies.";
 "GIF search keys, archive behavior, Instagram pacing, and Studio quick snippets." = "GIF search keys, archive behavior, Instagram pacing, and Studio quick snippets.";
 "Control macOS alert persistence, per-app stacking, and message previews." = "Control macOS alert persistence, per-app stacking, and message previews.";
@@ -262,7 +263,7 @@
 "Sites where Frequency never saves a login" = "Sites where Frequency never saves a login";
 "It still fills logins you already saved." = "It still fills logins you already saved.";
 "Keep all browser tabs & profiles loaded" = "Keep all browser tabs & profiles loaded";
-"Prevents any browser page, YouTube tab, or Instagram/Fansly profile from unloading on idle or memory pressure." = "Prevents any browser page, YouTube tab, or Instagram/Fansly profile from unloading on idle or memory pressure.";
+"Prevents any browser page, YouTube tab, or Instagram, Fansly or WeChat profile from unloading on idle or memory pressure." = "Prevents any browser page, YouTube tab, or Instagram, Fansly or WeChat profile from unloading on idle or memory pressure.";
 "Sites that stay loaded" = "Sites that stay loaded";
 "A site here keeps its page in memory when you leave it. Subdomains are included." = "A site here keeps its page in memory when you leave it. Subdomains are included.";
 "Lean mode" = "Lean mode";
@@ -290,8 +291,8 @@
 "No accounts connected yet." = "No accounts connected yet.";
 "Connected" = "Connected";
 "Browser profiles" = "Browser profiles";
-"Instagram and Fansly profiles" = "Instagram and Fansly profiles";
-"Choose Personal or Work, and which VPN tunnel each profile uses." = "Choose Personal or Work, and which VPN tunnel each profile uses.";
+"Instagram, Fansly and WeChat profiles" = "Instagram, Fansly and WeChat profiles";
+"Choose Personal or Work, and how each profile uses a VPN." = "Choose Personal or Work, and how each profile uses a VPN.";
 "VPN tunnels" = "VPN tunnels";
 "Built-in VPN tunnels" = "Built-in VPN tunnels";
 "No VPN tunnels imported yet." = "No VPN tunnels imported yet.";

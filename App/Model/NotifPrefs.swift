@@ -15,6 +15,7 @@ enum NotifPrefs {
         ("linkedin", "LinkedIn", ["linkedin"]),
         ("instagram", "Instagram", ["instagram"]),
         ("fansly", "Fansly", ["fansly"]),
+        ("wechat", "WeChat", ["wechat"]),
     ]
 
     static func key(for network: String) -> String {

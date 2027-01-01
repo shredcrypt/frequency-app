@@ -49,7 +49,7 @@ enum StudioSpace: String, CaseIterable, Identifiable {
         case .all:
             return true
         case .chats:
-            return ["imessage", "whatsapp", "signal", "telegram", "messenger", "linkedin", "gmail", "imap"].contains(network)
+            return ["imessage", "whatsapp", "signal", "telegram", "messenger", "wechat", "linkedin", "gmail", "imap"].contains(network)
         case .creator:
             return ["signal", "fanvue", "fansly", "instagram"].contains(network)
                 || (lowerHost?.contains("drive.google.com") == true)

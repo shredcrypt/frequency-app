@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
 struct SidebarView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openWindow) private var openWindow
-    @AppStorage("sidebar.sections") private var sectionsRaw = "inbox,mail,pages,instagram,fansly,networks"
+    @AppStorage("sidebar.sections") private var sectionsRaw = "inbox,mail,pages,instagram,fansly,wechat,networks"
     @AppStorage("order.inbox") private var inboxRaw = "all,work,personal,low,archive"
     @AppStorage("order.mail") private var mailRaw = ""
     /// Which mail folders are open (Inbox open by default, like before).
@@ -119,7 +119,7 @@ struct SidebarView: View {
     // MARK: sections
 
     private var sections: [String] {
-        let defaults = ["inbox", "mail", "pages", "instagram", "fansly", "networks"]
+        let defaults = ["inbox", "mail", "pages", "instagram", "fansly", "wechat", "networks"]
         if sectionsRaw.isEmpty { return defaults }
         var out: [String] = []
         var seen = Set<String>()
@@ -137,7 +137,7 @@ struct SidebarView: View {
         case "mail": mailSection
         case "pages": pagesSection
         case "instagram": InstagramSidebarSection(dragging: $dragging)
-        case "fansly": InstagramSidebarSection(dragging: $dragging, site: "fansly")
+        case "fansly", "wechat": InstagramSidebarSection(dragging: $dragging, site: s)
         case "networks": networksSection
         default: EmptyView()
         }
@@ -410,7 +410,7 @@ struct SidebarTabsSection: View {
             }
             .background(TabArea(kind: .tabsSection))
             .alert("Rename profile", isPresented: Binding(get: { renamingIG != nil }, set: { if !$0 { renamingIG = nil } })) {
-                TextField("Name (e.g. your @handle)", text: $newIGName)
+                TextField(ig.nameHint(renamingIG), text: $newIGName)
                 Button("Save") {
                     if let id = renamingIG { ig.rename(id, to: newIGName) }
                     renamingIG = nil

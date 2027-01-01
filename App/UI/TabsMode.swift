@@ -283,12 +283,12 @@ extension AppModel {
         placeTab(id, zone: .top, before: nil, via: "menu")
     }
 
-    // MARK: Instagram / Fansly accounts
+    // MARK: Instagram / Fansly / WeChat accounts
 
-    /// Adds an account and opens it. Instagram goes in the sidebar, whatever else is there.
+    /// Adds an account and opens it. Instagram and WeChat go in the sidebar, whatever else is there.
     func addWebAccount(site: String) {
         let id = InstagramProfiles.shared.addProfile(site: site)
-        if site == "instagram", let tab = topTabID(for: .instagram(id)) { placeTab(tab, zone: .sidebar, before: nil, via: "new account") }
+        if site != "fansly", let tab = topTabID(for: .instagram(id)) { placeTab(tab, zone: .sidebar, before: nil, via: "new account") }
         filter = .instagram(id)
     }
 
@@ -594,7 +594,7 @@ struct NetworkTabBar: View {
         .clipped()
         .background(.bar)
         .alert("Rename profile", isPresented: Binding(get: { renamingIG != nil }, set: { if !$0 { renamingIG = nil } })) {
-            TextField("Name (e.g. your @handle)", text: $newIGName)
+            TextField(ig.nameHint(renamingIG), text: $newIGName)
             Button("Save") {
                 if let id = renamingIG { ig.rename(id, to: newIGName) }
                 renamingIG = nil

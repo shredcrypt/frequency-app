@@ -94,6 +94,21 @@ final class PopupWindows: NSObject, WKUIDelegate, WKNavigationDelegate, NSWindow
         showFailure(error, in: webView)
     }
 
+    /// A link that turns out to be a file is saved to Downloads, instead of leaving an empty window.
+    /// A window of an account with its own VPN tunnel keeps WebKit's own choice, as before.
+    func webView(_ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
+                 decisionHandler: @escaping @MainActor @Sendable (WKNavigationResponsePolicy) -> Void) {
+        guard webView.configuration.websiteDataStore.proxyConfigurations.isEmpty else {
+            return decisionHandler(response.canShowMIMEType ? .allow : .cancel)
+        }
+        decisionHandler(WeChatPage.policy(for: response))
+    }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        BrowserDownloads.shared.take(download)
+        if webView.backForwardList.currentItem == nil { close(webView) } // it never showed a page
+    }
+
     /// The page's process died: load it again instead of leaving an empty window.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         AppLog.write("popup: page stopped working, reloading \(webView.url?.host ?? "?")")
@@ -173,7 +188,9 @@ final class PopupWindows: NSObject, WKUIDelegate, WKNavigationDelegate, NSWindow
     // "OK", "Are you sure?" and "Type a name" boxes on sign-in pages.
     func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo) async {
-        await WebDialogs.alert(message, from: webView, frame: frame, log: "window")
+        let refused = InstagramProfiles.shared.isSignedOutWeChat(webView)
+        if refused { AppLog.write("wechat: the sign-in page showed a message, most likely that this account isn't allowed in") }
+        await WebDialogs.alert(refused ? WeChatPolicy.refusal(message) : message, from: webView, frame: frame, log: "window")
     }
     func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String,
                  initiatedByFrame frame: WKFrameInfo) async -> Bool {

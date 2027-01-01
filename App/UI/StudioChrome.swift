@@ -87,7 +87,7 @@ struct StudioTabBar: View {
         // The whole bar takes a dropped tab, also when it has no tabs left.
         .background(TabArea(kind: .top))
         .alert("Rename profile", isPresented: Binding(get: { renamingIG != nil }, set: { if !$0 { renamingIG = nil } })) {
-            TextField("Name (e.g. your @handle)", text: $newIGName)
+            TextField(ig.nameHint(renamingIG), text: $newIGName)
             Button("Save") {
                 if let id = renamingIG { ig.rename(id, to: newIGName) }
                 renamingIG = nil
@@ -561,6 +561,8 @@ struct StudioToolbarContextual: View {
     var body: some View {
         HStack(spacing: 2) {
             InstagramSaveButtons()
+            if case .instagram(let id) = model.filter, InstagramProfiles.shared.isLive(id),
+               InstagramProfiles.shared.profiles.first(where: { $0.id == id })?.isWeChat == true { BrowserDownloadsMenu() }
             if model.canGoBackToMessages {
                 StudioToolButton(symbol: "tray", help: "Back to messages") { model.backToMessages() }
             }
@@ -688,6 +690,9 @@ struct StudioToolbarNavigate: View {
             }
             Button("Add Fansly Account") {
                 model.addWebAccount(site: "fansly")
+            }
+            Button("Add WeChat Account") {
+                model.addWebAccount(site: "wechat")
             }
             Button("Open Stream") { model.filter = .stream }
             Divider()
@@ -843,7 +848,7 @@ enum StudioSplitTargets {
         case .stream: return "film.stack"
         case .history: return "clock"
         case .imageStudio: return "sparkles.rectangle.stack"
-        case .instagram: return "camera"
+        case .instagram: return network == "wechat" ? Networks.symbol(network) : "camera"
         case .network(let n): return Networks.symbol(n)
         }
     }

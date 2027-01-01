@@ -31,6 +31,7 @@ enum SendErrorText {
         case "fanvue": "Fanvue"
         case "instagram": "Instagram"
         case "imessage": "Messages"
+        case "wechat": "WeChat"
         case "": "The service"
         default: n.prefix(1).uppercased() + n.dropFirst()
         }

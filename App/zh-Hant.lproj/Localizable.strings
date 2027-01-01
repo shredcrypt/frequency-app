@@ -33,6 +33,7 @@
 "See how much memory each tab is using" = "查看每個標籤頁使用的記憶體";
 "Lock Frequency (⌃⌘L) — Touch ID to open" = "鎖定 Frequency (⌃⌘L) — 使用 Touch ID 解鎖";
 "Rename profile" = "重新命名設定檔";
+"Name" = "名稱";
 "Name (e.g. your @handle)" = "名稱（例如您的 @帳號）";
 "Save" = "儲存";
 "Cancel" = "取消";
@@ -200,7 +201,7 @@
 
 /* Settings Section Subtitles */
 "A sleeker, faster Frequency built around how you actually message, browse, and run your work." = "更簡潔流暢的 Frequency，貼合您日常收發訊息、瀏覽網頁與處理工作的節奏。";
-"Manage linked messengers, Instagram & Fansly profiles, and Work vs. Personal routing." = "管理已連結的通訊軟體、Instagram 與 Fansly 設定檔，以及工作與個人分流。";
+"Manage linked messengers, Instagram, Fansly & WeChat profiles, and Work vs. Personal routing." = "管理已連結的通訊軟體、Instagram、Fansly 與 WeChat 設定檔，以及工作與個人分流。";
 "Direct Gmail push sync, IMAP mailboxes, signatures, undo-send timing, and quick replies." = "Gmail 即時推播同步、IMAP 信箱、簽名檔、取消傳送時間與快速回覆。";
 "GIF search keys, archive behavior, Instagram pacing, and Studio quick snippets." = "GIF 搜尋金鑰、封存行為、Instagram 發送節奏與 Studio 快速範本。";
 "Control macOS alert persistence, per-app stacking, and message previews." = "控制 macOS 通知停留方式、各 App 堆疊規則與訊息預覽。";
@@ -262,7 +263,7 @@
 "Sites where Frequency never saves a login" = "永不儲存登入資訊的網站";
 "It still fills logins you already saved." = "仍會填入您先前已儲存的登入資訊。";
 "Keep all browser tabs & profiles loaded" = "保持所有瀏覽器標籤頁與設定檔常駐載入";
-"Prevents any browser page, YouTube tab, or Instagram/Fansly profile from unloading on idle or memory pressure." = "防止任何瀏覽器標籤頁、YouTube 標籤頁或 Instagram/Fansly 設定檔因閒置或記憶體壓力而被釋放。";
+"Prevents any browser page, YouTube tab, or Instagram, Fansly or WeChat profile from unloading on idle or memory pressure." = "防止任何瀏覽器標籤頁、YouTube 標籤頁或 Instagram、Fansly 或 WeChat 設定檔因閒置或記憶體壓力而被釋放。";
 "Sites that stay loaded" = "保持常駐載入的網站";
 "A site here keeps its page in memory when you leave it. Subdomains are included." = "列入此處的網站在切換離開時仍會保留在記憶體中（包含子網域）。";
 "Lean mode" = "精簡模式";
@@ -290,8 +291,8 @@
 "No accounts connected yet." = "尚未連結任何帳號。";
 "Connected" = "已連線";
 "Browser profiles" = "瀏覽器設定檔";
-"Instagram and Fansly profiles" = "Instagram 與 Fansly 設定檔";
-"Choose Personal or Work, and which VPN tunnel each profile uses." = "選擇「個人」或「工作」，以及各設定檔所使用的 VPN 通道。";
+"Instagram, Fansly and WeChat profiles" = "Instagram、Fansly 與 WeChat 設定檔";
+"Choose Personal or Work, and how each profile uses a VPN." = "選擇「個人」或「工作」，以及各設定檔使用 VPN 的方式。";
 "VPN tunnels" = "VPN 通道";
 "Built-in VPN tunnels" = "內建 VPN 通道";
 "No VPN tunnels imported yet." = "尚未匯入任何 VPN 通道。";

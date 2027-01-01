@@ -2,7 +2,7 @@ import AppKit
 import WebKit
 
 /// Watches the pages of accounts that use their own tunnel: a load that fails says so, and one that was cut off
-/// by a reconnect is loaded again when the tunnel is back.
+/// by a reconnect is loaded again when the tunnel is back. `WeChatPage` passes WeChat's loads on to it, without a tunnel.
 ///
 /// Deliberately not implemented: the policy callbacks (WebKit's own choices stay as they were) and
 /// `webViewWebContentProcessDidTerminate` (without it WebKit reloads a crashed page by itself).
@@ -18,6 +18,8 @@ final class AccountPageLoads: NSObject, WKNavigationDelegate {
 
     /// What the card over the page says.
     private(set) var failed: [UUID: Failure] = [:]
+    /// Pages whose site isn't answering yet and that are being opened again by themselves.
+    private(set) var slow: Set<UUID> = []
     @ObservationIgnored private var interrupted: [UUID: URL] = [:]
     @ObservationIgnored private var loading: [UUID: URL] = [:]
 
@@ -30,6 +32,15 @@ final class AccountPageLoads: NSObject, WKNavigationDelegate {
 
     /// Nothing was loaded, for this reason.
     func say(_ id: UUID, _ url: URL, _ message: String) { failed[id] = Failure(url: url, message: message) }
+
+    /// The site hasn't answered yet, and the page is being opened again.
+    func stillTrying(_ web: WKWebView) { if let id = account(web) { slow.insert(id) } }
+    func stopTrying(_ web: WKWebView) { if let id = account(web) { slow.remove(id) } }
+
+    func say(_ web: WKWebView, _ message: String) { if let id = account(web), let url = web.url { say(id, url, message) } }
+    func hasFailed(_ web: WKWebView) -> Bool { account(web).map { failed[$0] != nil } ?? false }
+    /// Only what failed is opened again.
+    func resume(_ web: WKWebView) { if let id = account(web), failed[id] != nil { resume(id) } }
 
     /// The tunnel dropped: a page that was still loading is stopped, and remembered.
     func pause(_ id: UUID, _ web: WKWebView) {
@@ -47,6 +58,11 @@ final class AccountPageLoads: NSObject, WKNavigationDelegate {
               ig.accessState(for: p, pageOpen: false) == .ready else { return }
         interrupted[id] = nil
         failed[id] = nil
+        guard p.usesDedicatedTunnel else {
+            AppLog.write("account: loading a \(p.siteName) page again")
+            web.load(URLRequest(url: p.home))
+            return
+        }
         AppLog.write("vpn: loading \(p.name)'s page again after it was cut off")
         ig.loadChecked(id, web, url)
     }
@@ -55,6 +71,7 @@ final class AccountPageLoads: NSObject, WKNavigationDelegate {
         interrupted[id] = nil
         loading[id] = nil
         failed[id] = nil
+        slow.remove(id)
     }
 
     // MARK: What WebKit reports
@@ -92,10 +109,17 @@ final class AccountPageLoads: NSObject, WKNavigationDelegate {
         loading[id] = nil
         let code = (error as NSError).code, domain = (error as NSError).domain
         // Stopped on purpose, replaced by another page, or turned into a download: not a failure.
-        if code == NSURLErrorCancelled || domain == "WebKitErrorDomain" { return }
+        if code == NSURLErrorCancelled { return }
+        slow.remove(id)
+        if domain == "WebKitErrorDomain" { return }
         let ig = InstagramProfiles.shared
         guard let url, let p = ig.profiles.first(where: { $0.id == id }) else { return }
         guard ig.accessState(for: p) == .ready else { interrupted[id] = url; return }
+        guard p.usesDedicatedTunnel else {
+            AppLog.write("account: a \(p.siteName) page didn't load host=\(url.host ?? "") error=\(domain) \(code)")
+            failed[id] = Failure(url: url, message: WeChatPolicy.loadFailure(site: p.siteName, code: code))
+            return
+        }
         AppLog.write("vpn: \(p.name)'s page didn't load host=\(url.host ?? "") error=\(domain) \(code)")
         let tunnel = TunnelManager.shared.tunnels.first { $0.id == p.tunnelID }
         failed[id] = Failure(url: url, message: TunnelPolicy.loadFailure(site: Self.siteName(url, p), tunnel: tunnel?.name ?? "the VPN tunnel", code: code))

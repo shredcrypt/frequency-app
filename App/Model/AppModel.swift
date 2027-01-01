@@ -1389,7 +1389,8 @@ final class AppModel {
 
     /// Top-bar state. Every button stays in the same place; only its enabled look changes.
     var canGoBackToMessages: Bool {
-        if case .instagram = filter { return true }
+        // WeChat is one page that always shows its messages.
+        if case .instagram(let id) = filter { return InstagramProfiles.shared.profiles.first { $0.id == id }?.isWeChat != true }
         return false
     }
 
@@ -1555,7 +1556,7 @@ final class AppModel {
             AppLog.write("refresh: ⌘R reloaded YouTube")
         case .instagram(let id):
             InstagramProfiles.shared.reload(id)
-            AppLog.write("refresh: ⌘R reloaded the current Instagram/Fansly page")
+            AppLog.write("refresh: ⌘R reloaded the current account page")
         default:
             AppLog.write("refresh: ⌘R did nothing (this tab has no page)")
         }

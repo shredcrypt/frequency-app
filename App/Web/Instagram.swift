@@ -3,7 +3,7 @@ import Network
 import SwiftUI
 import WebKit
 
-/// Instagram accounts as separate Safari-engine profiles. Each profile has its own cookies and
+/// Instagram, Fansly and WeChat accounts as separate Safari-engine profiles. Each profile has its own cookies and
 /// storage, so several accounts stay signed in at once. A loaded profile costs ~150–250 MB;
 /// asleep it costs nothing. Sleeping happens on request, after an idle timeout, or automatically
 /// under macOS memory pressure (least-recently-used first).
@@ -12,7 +12,7 @@ struct IGProfile: Codable, Identifiable, Hashable {
     var name: String
     /// Minutes in the background before auto-sleep (0 = stay live).
     var sleepAfter: Int = 0
-    /// "instagram" or "fansly" — same browser-profile machinery, different site.
+    /// "instagram", "fansly" or "wechat" — same browser-profile machinery, different site.
     var site: String = "instagram"
     /// Personal or Work, like every other account (Work Mode only notifies for Work).
     var space: String = "personal"
@@ -22,11 +22,14 @@ struct IGProfile: Codable, Identifiable, Hashable {
     var vpnMode: ProfileVPNMode = .dedicated
     /// Saved WireGuard tunnel id when `vpnMode == .dedicated`.
     var tunnelID: String?
+    /// WeChat: the server this account signed in on, and whether it was signed in when its page last said so.
+    var webHost: String?
+    var signedIn: Bool?
 
     init(id: UUID, name: String, sleepAfter: Int = 0, site: String = "instagram", space: String = "personal") {
         self.id = id; self.name = name; self.sleepAfter = sleepAfter; self.site = site; self.space = space
         self.vpnMode = TunnelPolicy.defaultVPNMode(forSite: site)
-        self.requireVPN = true
+        self.requireVPN = vpnMode != .off
     }
 
     init(from d: Decoder) throws {
@@ -42,12 +45,15 @@ struct IGProfile: Codable, Identifiable, Hashable {
         vpnMode = mode
         requireVPN = mode != .off
         tunnelID = try c.decodeIfPresent(String.self, forKey: .tunnelID)
+        webHost = try c.decodeIfPresent(String.self, forKey: .webHost)
+        signedIn = try c.decodeIfPresent(Bool.self, forKey: .signedIn)
     }
 
     var isFansly: Bool { site == "fansly" }
+    var isWeChat: Bool { site == "wechat" }
     var usesDedicatedTunnel: Bool { requireVPN && vpnMode == .dedicated }
-    var siteName: String { isFansly ? "Fansly" : "Instagram" }
-    var home: URL { URL(string: isFansly ? "https://fansly.com/messages" : "https://www.instagram.com/direct/inbox/")! }
+    var siteName: String { Networks.name(site) }
+    var home: URL { isWeChat ? WeChatPolicy.home(host: webHost) : URL(string: isFansly ? "https://fansly.com/messages" : "https://www.instagram.com/direct/inbox/")! }
 }
 
 @MainActor
@@ -61,6 +67,7 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
     @ObservationIgnored private var viewToProfile: [ObjectIdentifier: UUID] = [:]
     @ObservationIgnored private var lastShown: [UUID: Date] = [:]
     private static let maxLiveProfiles = 4
+    @ObservationIgnored private var closedForMemory: Set<UUID> = []
     @ObservationIgnored private var lastSend: [UUID: Date] = [:]
     @ObservationIgnored private var lastRich: [UUID: Date] = [:]
     @ObservationIgnored private var countNotice: [UUID: DispatchWorkItem] = [:]
@@ -90,10 +97,10 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
     override init() {
         super.init()
         if let d = UserDefaults.standard.data(forKey: "ig.profiles"), let p = try? JSONDecoder().decode([IGProfile].self, from: d) { profiles = p }
-        let src = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        let src = DispatchSource.makeMemoryPressureSource(eventMask: [.normal, .warning, .critical], queue: .main)
         src.setEventHandler { [weak self, weak src] in
             guard let self, let src else { return }
-            self.handleMemoryPressure(critical: src.data.contains(.critical))
+            if src.data == .normal { self.memoryIsFine() } else { self.handleMemoryPressure(critical: src.data.contains(.critical)) }
         }
         src.resume()
         pressure = src
@@ -102,7 +109,7 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
         }
     }
 
-    /// Instagram profiles start loading at launch (live with auto-sleep, as chosen). Fansly loads only
+    /// Instagram and WeChat profiles start loading at launch (live with auto-sleep, as chosen). Fansly loads only
     /// when you open it, unless you set it to stay live.
     func startAll() {
         VPNWatch.shared.onChange = { [weak self] up in self?.vpnChanged(up) }
@@ -368,6 +375,11 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
         p.id == visible || (!p.isFansly && p.sleepAfter == 0) || StudioMode.shared.isVisibleOnScreen(.instagram(p.id))
     }
 
+    /// Messages only arrive while WeChat's page is open, so one set to stay open isn't closed to make room for other pages.
+    private func keepsReceiving(_ id: UUID) -> Bool {
+        profiles.contains { $0.id == id && $0.isWeChat && staysOpen($0) }
+    }
+
     private func stopAutoReconnect(_ id: UUID) {
         autoReconnectTasks.removeValue(forKey: id)?.task.cancel()
     }
@@ -408,7 +420,11 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
     /// Mac VPN dropped: profiles on the shared Mac VPN go to sleep at once so the site never sees your real address.
     private func vpnChanged(_ up: Bool) {
         TunnelManager.shared.refreshSystemVPNs()
-        guard !up else { return }
+        guard !up else {
+            // Messages only arrive while WeChat's page is open, so one that stays live opens again in the background too.
+            for p in profiles where p.isWeChat && p.requireVPN && staysOpen(p) { wake(p.id) }
+            return
+        }
         for p in profiles where p.requireVPN && p.vpnMode == .system {
             if webViews[p.id] != nil { sleep(p.id) } else { PopupWindows.shared.closeAll(forProfileID: p.id) }
             AgentDesk.shared.abortIsolatedRuns(forProfileID: p.id, reason: "The VPN went off, and \(p.name) only connects while it is on. So this task stopped.")
@@ -565,6 +581,7 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
 
     private func networkDidReturn() {
         TunnelManager.shared.refreshSystemVPNs()
+        for p in profiles where p.isWeChat { AccountPageLoads.shared.resume(p.id) }
         for p in profiles where p.usesDedicatedTunnel && p.tunnelID != nil && !explicitlySlept.contains(p.id) && webViews[p.id] == nil {
             let st = accessState(for: p)
             let isErrored: Bool = {
@@ -639,7 +656,7 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
 
     func setRequireVPN(_ id: UUID, _ on: Bool) {
         guard let i = profiles.firstIndex(where: { $0.id == id }) else { return }
-        setVPNMode(id, on ? TunnelPolicy.defaultVPNMode(forSite: profiles[i].site) : .off)
+        setVPNMode(id, on ? TunnelPolicy.requiredVPNMode(forSite: profiles[i].site) : .off)
     }
 
     func tabHelp(for p: IGProfile) -> String {
@@ -673,11 +690,12 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
 
     @discardableResult
     func addProfile(site: String = "instagram") -> UUID {
-        let word = site == "fansly" ? "Fansly" : "Instagram", taken = Set(profiles.map(\.name))
+        let word = Networks.name(site), taken = Set(profiles.map(\.name))
         let n = (1...).first { !taken.contains("\(word) \($0)") } ?? 1   // after a removal, never a name that is still in use
         // Fansly is heavy: by default it sleeps 10 minutes after you leave it.
-        var p = IGProfile(id: UUID(), name: "\(word) \(n)", sleepAfter: site == "fansly" ? 10 : 0, site: site)
-        p.requireVPN = true   // the address the site sees never changes by accident; the tab's menu turns it off
+        // Instagram and Fansly start with a VPN required (see `TunnelPolicy.defaultVPNMode`), so the address the site sees
+        // never changes by accident; the tab's menu turns it off.
+        let p = IGProfile(id: UUID(), name: "\(word) \(n)", sleepAfter: site == "fansly" ? 10 : 0, site: site)
         profiles.append(p)
         save()
         return p.id
@@ -695,6 +713,10 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
         profiles.move(fromOffsets: IndexSet(integer: fi), toOffset: ti > fi ? ti + 1 : ti)
         save()
     }
+
+    /// The grey text in an empty name field.
+    func nameHint(_ id: UUID?) -> LocalizedStringKey { nameHint(site: profiles.first { $0.id == id }?.site) }
+    func nameHint(site: String?) -> LocalizedStringKey { site == "wechat" ? "Name" : "Name (e.g. your @handle)" }
 
     func rename(_ id: UUID, to name: String) {
         guard let i = profiles.firstIndex(where: { $0.id == id }) else { return }
@@ -772,7 +794,7 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
     private func webView(for id: UUID, opening: URL?, lastTry: Bool) -> WKWebView {
         if let wv = webViews[id] { return wv }
         let profile = profiles.first { $0.id == id }
-        let fansly = profile?.isFansly == true
+        let fansly = profile?.isFansly == true, weChat = profile?.isWeChat == true
         let cfg = WKWebViewConfiguration()
         let store = WKWebsiteDataStore(forIdentifier: id) // fully separate cookies/storage per account
         let isolated = profile?.usesDedicatedTunnel == true
@@ -785,7 +807,7 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
         cfg.mediaTypesRequiringUserActionForPlayback = .all
         let world = WKContentWorld.world(name: "frequency") // isolated: the site's own scripts can't see it
         cfg.userContentController.add(self, contentWorld: world, name: "fq")
-        cfg.userContentController.addUserScript(WKUserScript(source: fansly ? Self.leanWatcherJS : Self.watcherJS,
+        cfg.userContentController.addUserScript(WKUserScript(source: fansly ? Self.leanWatcherJS : weChat ? WeChatPolicy.watcherJS : Self.watcherJS,
                                                              injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: world))
         if fansly, let rules = LeanRules.shared.list { cfg.userContentController.add(rules) }
         // The site's own notifications ("Sam: hey") become Mac notifications. Runs in the page (that's
@@ -793,6 +815,10 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
         // the isolated script above passes on, so the page never gets a line to Frequency.
         cfg.userContentController.addUserScript(WKUserScript(source: Self.notificationShimJS, injectionTime: .atDocumentStart,
                                                              forMainFrameOnly: true, in: .page))
+        if weChat {
+            cfg.userContentController.addUserScript(WKUserScript(source: WeChatPolicy.pageJS, injectionTime: .atDocumentStart,
+                                                                 forMainFrameOnly: true, in: .page))
+        }
         if fansly { // download buttons on your Bookmarks page (see FanslyDownloads)
             cfg.userContentController.addUserScript(WKUserScript(source: FanslyDownloads.pageJS, injectionTime: .atDocumentStart,
                                                                  forMainFrameOnly: true, in: .page))
@@ -805,7 +831,7 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
             MainActor.assumeIsolated { WebZoom.save(w.magnification, for: "ig:" + id.uuidString) }
         }
         wv.uiDelegate = PopupWindows.shared // "Continue with Facebook" etc.
-        if isolated { wv.navigationDelegate = AccountPageLoads.shared }
+        if isolated { wv.navigationDelegate = AccountPageLoads.shared } else if weChat { wv.navigationDelegate = WeChatPage.shared }
         if proxyOK && hardened {
             let targetURL = opening ?? (AppHome.isTestApp(AppHome.bundleID) ? Self.checkHome : nil) ?? profile?.home ?? URL(string: "https://www.instagram.com/direct/inbox/")!
             if isolated {
@@ -828,15 +854,16 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
     /// Caps concurrent live profile WebViews to keep memory bounded while sparing visible
     /// profiles and any profile with held outgoing messages.
     private func enforceLiveProfileLimit(excluding keepID: UUID?) {
-        guard !FlowMode.shared.on, webViews.count > Self.maxLiveProfiles else { return }
-        let candidates = webViews.keys
+        let counted = webViews.keys.filter { !keepsReceiving($0) }
+        guard !FlowMode.shared.on, counted.count > Self.maxLiveProfiles else { return }
+        let candidates = counted
             .filter { id in
                 id != keepID && id != visible
                     && !StudioMode.shared.isVisibleOnScreen(.instagram(id))
                     && (held[id]?.isEmpty ?? true)
             }
             .sorted { (lastShown[$0] ?? .distantPast) < (lastShown[$1] ?? .distantPast) }
-        var excess = webViews.count - Self.maxLiveProfiles
+        var excess = counted.count - Self.maxLiveProfiles
         for id in candidates where excess > 0 {
             sleep(id)
             excess -= 1
@@ -897,14 +924,20 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
         }
     }
 
+    /// The page of a WeChat account before it is signed in. The only message it shows then is WeChat's "no".
+    func isSignedOutWeChat(_ web: WKWebView) -> Bool {
+        profiles.contains { $0.isWeChat && $0.signedIn != true && webViews[$0.id] === web }
+    }
+
     func isLive(_ id: UUID) -> Bool { liveIDs.contains(id) }
 
     /// Reload the page you're looking at. If it was asleep, waking it loads the same site again.
     func reload(_ id: UUID) {
         if let wv = webViews[id] {
+            if AccountPageLoads.shared.slow.contains(id), let p = profiles.first(where: { $0.id == id }) { wv.load(URLRequest(url: p.home)); return } // nothing opened yet to reload
             guard AccountPageLoads.shared.failed[id] != nil else { wv.reload(); return }
             // Not confirmed right now: the page is loaded again as soon as it is.
-            if !MacAddressWatch.shared.isConfirmed { MacAddressWatch.shared.tryNow() }
+            if profiles.first(where: { $0.id == id })?.usesDedicatedTunnel == true, !MacAddressWatch.shared.isConfirmed { MacAddressWatch.shared.tryNow() }
             AccountPageLoads.shared.resume(id)
             return
         }
@@ -977,18 +1010,30 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
         TunnelManager.shared.release(tunnelID: tid, lease: Self.tabLease(id))
     }
 
-    private func handleMemoryPressure(critical: Bool) {
+    /// Not private for the check in the test app.
+    func handleMemoryPressure(critical: Bool) {
         guard !FlowMode.shared.on else { return } // Keep Everything Loaded: pages stay live
         let candidates = webViews.keys
             .filter {
                 $0 != visible
                     && !StudioMode.shared.isVisibleOnScreen(.instagram($0))
-                    && (critical || (held[$0]?.isEmpty ?? true))
+                    && (critical || ((held[$0]?.isEmpty ?? true) && !keepsReceiving($0)))
             }
             .sorted { (lastShown[$0] ?? .distantPast) < (lastShown[$1] ?? .distantPast) }
         guard !candidates.isEmpty else { return }
         let count = critical ? candidates.count : max(1, candidates.count / 2)
-        for id in candidates.prefix(count) { sleep(id) }
+        for id in candidates.prefix(count) {
+            if keepsReceiving(id) {
+                closedForMemory.insert(id)
+                AppLog.write("wechat: closed a page because the Mac is almost out of memory. It opens again when there is room")
+            }
+            sleep(id)
+        }
+    }
+
+    func memoryIsFine() {
+        for id in closedForMemory where keepsReceiving(id) { wake(id) }
+        closedForMemory = []
     }
 
     private func idleSleep() {
@@ -1003,23 +1048,8 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
     func userContentController(_ ucc: WKUserContentController, didReceive message: WKScriptMessage) {
         guard let body = message.body as? [String: Any], let wv = message.webView,
               let id = viewToProfile[ObjectIdentifier(wv)] else { return }
-        if let n = body["unread"] as? Int {
-            let old = unread[id] ?? 0
-            unread[id] = n
-            let lookingAtIt = id == visible && NSApp.isActive
-            let justSent = Date().timeIntervalSince(lastSend[id] ?? .distantPast) < 10
-            if n > old, !lookingAtIt, !justSent, let p = profiles.first(where: { $0.id == id }) {
-                // Wait a moment: if the site shows its own notification (with who and what), use that instead.
-                countNotice[id]?.cancel()
-                let w = DispatchWorkItem { [weak self] in
-                    guard let self, Date().timeIntervalSince(self.lastRich[id] ?? .distantPast) > 6 else { return }
-                    Notifier.shared.postSimple(title: p.name, body: n == 1 ? "New \(p.siteName) message" : "\(n) unread \(p.siteName) messages",
-                                               tag: "ig-\(id)", work: p.space == "work", network: p.site, profile: id)
-                }
-                countNotice[id] = w
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: w)
-            }
-        }
+        if let n = body["unread"] as? Int { gotUnread(id, n) }
+        if let d = body["wechat"] as? [String: Any] { weChatSaid(id, d, host: wv.url?.host) }
         if let n = body["notify"] as? [String: Any], let p = profiles.first(where: { $0.id == id }) {
             let title = (n["title"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let text = (n["body"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1043,6 +1073,53 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
             held[id, default: []].append(HeldMessage(text: text, thread: thread, at: wait))
             schedule(id)
         }
+    }
+
+    /// quiet: the site's own "no notifications" is on, so only the number changes.
+    private func gotUnread(_ id: UUID, _ n: Int, quiet: Bool = false) {
+        let old = unread[id] ?? 0
+        unread[id] = n
+        let lookingAtIt = id == visible && NSApp.isActive
+        let justSent = Date().timeIntervalSince(lastSend[id] ?? .distantPast) < 10
+        guard n > old, !quiet, !lookingAtIt, !justSent, let p = profiles.first(where: { $0.id == id }) else { return }
+        // Wait a moment: if the site shows its own notification (with who and what), use that instead.
+        countNotice[id]?.cancel()
+        let w = DispatchWorkItem { [weak self] in
+            guard let self, Date().timeIntervalSince(self.lastRich[id] ?? .distantPast) > 6 else { return }
+            Notifier.shared.postSimple(title: p.name, body: n == 1 ? "New \(p.siteName) message" : "\(n) unread \(p.siteName) messages",
+                                       tag: "ig-\(id)", work: p.space == "work", network: p.site, profile: id)
+        }
+        countNotice[id] = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: w)
+    }
+
+    /// What a WeChat page says about itself (see `WeChatPolicy.pageJS`). WeChat ends web sign-ins by itself after a while,
+    /// and then no message arrives here any more, so that is said out loud.
+    private func weChatSaid(_ id: UUID, _ d: [String: Any], host: String?) {
+        guard let i = profiles.firstIndex(where: { $0.id == id }), profiles[i].isWeChat, let signedIn = d["signedIn"] as? Bool else { return }
+        if let error = d["error"] as? String { AppLog.write("wechat: couldn't read the unread count (\(error))") }
+        if let n = d["unread"] as? Int { gotUnread(id, n, quiet: d["quiet"] as? Bool == true) }
+        let was = profiles[i].signedIn == true
+        guard was != signedIn || (signedIn && WeChatPolicy.isOwnHost(host) && profiles[i].webHost != host) else { return }
+        profiles[i].signedIn = signedIn
+        if signedIn, WeChatPolicy.isOwnHost(host) { profiles[i].webHost = host } // opens there next time, still signed in
+        save()
+        AppLog.write("wechat: an account is signed \(signedIn ? "in" : "out")")
+        if signedIn, let web = webViews[id] { WeChatPage.shared.signedIn(web) }
+        if was, !signedIn, !(id == visible && NSApp.isActive) {
+            let p = profiles[i]
+            Notifier.shared.postSimple(title: p.name, body: "WeChat signed you out. Open it and sign in again to get messages here.",
+                                       tag: "wx-out-\(id)", work: p.space == "work", network: p.site, profile: id)
+        }
+    }
+
+    /// A page in the background that gave up: nothing else would show that messages stopped. True when the person was told or sees it.
+    func tellWeChatIsDown(_ web: WKWebView) -> Bool {
+        guard let id = viewToProfile[ObjectIdentifier(web)], let p = profiles.first(where: { $0.id == id }), p.signedIn == true else { return false }
+        if id == visible && NSApp.isActive { return true } // the card over the page says it
+        Notifier.shared.postSimple(title: p.name, body: "WeChat isn't loading, so no messages arrive here. Frequency keeps trying.",
+                                   tag: "wx-down-\(id)", work: p.space == "work", network: p.site, profile: id)
+        return true
     }
 
     /// Tell the page whether the next Enter may go straight through (pacing allowance).
@@ -1310,6 +1387,8 @@ struct InstagramPane: View {
                                 TunnelReconnectingCard(profile: p, tunnelName: reconnectingName)
                             } else if let failure = loads.failed[profileID] {
                                 PageLoadErrorCard(profile: p, message: failure.message)
+                            } else if loads.slow.contains(profileID) {
+                                PageSlowCard(profile: p)
                             }
                         }
                     } else if let reconnectingName {
@@ -1393,11 +1472,11 @@ struct InstagramSidebarSection: View {
         if !list.isEmpty {
           VStack(alignment: .leading, spacing: 2) {
             HStack {
-                SidebarHeader(site == "fansly" ? "Fansly" : "Instagram")
+                SidebarHeader(Networks.name(site))
                 Spacer()
                 Button { model.addWebAccount(site: site) } label: { Image(systemName: "plus").font(.app(11)) }
                     .buttonStyle(.plain).foregroundStyle(.secondary).padding(.trailing, 10).padding(.top, 10)
-                    .help(site == "fansly" ? "Add another Fansly account" : "Add another Instagram account")
+                    .help("Add another \(Networks.name(site)) account")
             }
             ForEach(list) { p in
                 let selected = model.filter == .instagram(p.id)
@@ -1437,7 +1516,8 @@ struct InstagramSidebarSection: View {
                         Button("After 15 min in the background") { ig.setSleepAfter(p.id, minutes: 15) }
                         Button("After 1 hour in the background") { ig.setSleepAfter(p.id, minutes: 60) }
                     }
-                    if AgentActivity.shared.pauses[InstagramProfiles.lane(p.id)] == nil {
+                    if p.isWeChat { // background AI tasks can't open WeChat at all
+                    } else if AgentActivity.shared.pauses[InstagramProfiles.lane(p.id)] == nil {
                         Button("Pause AI on This Account") {
                             AgentActivity.shared.pause(lane: InstagramProfiles.lane(p.id), label: p.name)
                             model.filter = .instagram(p.id)
@@ -1463,7 +1543,7 @@ struct InstagramSidebarSection: View {
                 }
             }
             .alert("Rename profile", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
-                TextField("Name (e.g. your @handle)", text: $newName)
+                TextField(ig.nameHint(site: site), text: $newName)
                 Button("Save") { if let id = renaming { ig.rename(id, to: newName) }; renaming = nil }
                 Button("Cancel", role: .cancel) { renaming = nil }
             }

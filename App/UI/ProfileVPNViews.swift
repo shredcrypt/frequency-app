@@ -15,7 +15,7 @@ enum TunnelModeConfirm {
 
     @MainActor
     static func confirmSharedMacVPN(for profile: IGProfile) -> Bool {
-        if profile.isFansly || (profile.requireVPN && profile.vpnMode == .system) { return true }
+        if !TunnelPolicy.mayUseOwnTunnel(site: profile.site) || (profile.requireVPN && profile.vpnMode == .system) { return true }
         let box = NSAlert()
         box.messageText = "Use Mac's shared VPN for \(profile.name)?"
         box.informativeText = "This connects \(profile.name) through your Mac's VPN instead of its own tunnel, sharing the Mac VPN's IP address with your Mac and every other account using it."
@@ -86,7 +86,7 @@ struct ProfileVPNMenu: View {
         }
     }
 
-    /// Fansly stays on the Mac's VPN: its downloads don't go through the page.
+    /// Fansly and WeChat only know the Mac's own VPN (see `TunnelPolicy.mayUseOwnTunnel`).
     private var ownTunnel: Bool { TunnelPolicy.mayUseOwnTunnel(site: profile.site) }
 
     @ViewBuilder
@@ -378,7 +378,7 @@ struct AddressCheckCard: View {
     }
 }
 
-/// The tunnel is up but the site's page didn't load.
+/// The site's page didn't load. With a tunnel: although the tunnel is up.
 struct PageLoadErrorCard: View {
     let profile: IGProfile
     let message: String
@@ -393,8 +393,26 @@ struct PageLoadErrorCard: View {
                 .fixedSize(horizontal: false, vertical: true).frame(maxWidth: 440)
             HStack(spacing: 10) {
                 Button("Try Again") { ig.reload(profile.id) }.buttonStyle(.borderedProminent)
-                ChangeTunnelMenu(profile: profile, label: "Change Tunnel…")
+                if profile.usesDedicatedTunnel { ChangeTunnelMenu(profile: profile, label: "Change Tunnel…") }
             }
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+}
+
+/// The site hasn't answered yet. The page is being opened again by itself.
+struct PageSlowCard: View {
+    let profile: IGProfile
+
+    var body: some View {
+        VStack(spacing: 12) {
+            ProgressView().controlSize(.regular)
+            Text("Opening \(profile.name)…").font(.app(15, weight: .semibold))
+            Text("\(profile.siteName) is slow to answer. Frequency keeps trying, you don't have to do anything.")
+                .font(.app(12)).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true).frame(maxWidth: 440)
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)

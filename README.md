@@ -1,7 +1,7 @@
 # Frequency
 
 A native Mac app that puts your chats, email and browser in one window: iMessage, WhatsApp, Signal, Telegram,
-Messenger, LinkedIn, Gmail and other email, Instagram, Fansly, Fanvue and YouTube. Everything runs on your Mac.
+Messenger, WeChat, LinkedIn, Gmail and other email, Instagram, Fansly, Fanvue and YouTube. Everything runs on your Mac.
 There is no Frequency server and no Frequency account.
 
 It starts empty: you connect your own accounts, and your chats, logins and keys stay on your Mac. Free and open source (AGPL-3.0).
@@ -59,6 +59,7 @@ Never ask the person to paste passwords or keys into a chat. They type them into
 | iMessage | Allow Full Disk Access when Frequency asks, then restart Frequency |
 | Telegram | Your own free key from my.telegram.org (Frequency shows the steps), then a QR code |
 | Messenger, LinkedIn | Sign in on their own page inside Frequency |
+| WeChat | Add the account, then scan the code on its page with WeChat on your phone. It is WeChat's own web page, so its chats stay there and aren't in the shared inbox. WeChat decides which accounts may use it |
 | Instagram, Fansly | Add the account, then sign in on its page. Both wait for a VPN at first: Instagram for a WireGuard file of your own, Fansly for your Mac's VPN. If you don't use one, right-click the account → VPN Tunnel (Instagram) or VPN (Fansly) → No VPN (Direct) |
 | Gmail | Your own free Google project, about 10 minutes once: [docs/gmail-setup.md](docs/gmail-setup.md) |
 | Other email | Address and app password in Settings → Mail |

@@ -26,6 +26,17 @@ final class TunnelPolicyTests: XCTestCase {
         XCTAssertEqual(TunnelPolicy.migratedVPNMode(site: "instagram", requireVPN: true, savedMode: .system), .system)
     }
 
+    func testWeChatOnlyKnowsTheMacsOwnConnection() {
+        XCTAssertEqual(TunnelPolicy.defaultVPNMode(forSite: "wechat"), .off)
+        XCTAssertFalse(TunnelPolicy.mayUseOwnTunnel(site: "wechat"))
+        XCTAssertEqual(TunnelPolicy.migratedVPNMode(site: "wechat", requireVPN: false, savedMode: .off), .off)
+        XCTAssertEqual(TunnelPolicy.migratedVPNMode(site: "wechat", requireVPN: true, savedMode: .dedicated), .system)
+        // "Only with a VPN", turned on from no VPN at all.
+        XCTAssertEqual(TunnelPolicy.requiredVPNMode(forSite: "wechat"), .system)
+        XCTAssertEqual(TunnelPolicy.requiredVPNMode(forSite: "fansly"), .system)
+        XCTAssertEqual(TunnelPolicy.requiredVPNMode(forSite: "instagram"), .dedicated)
+    }
+
     func testAssignedAndSharedEndpointOwners() {
         let p1 = UUID(), p2 = UUID(), p3 = UUID()
         let t1 = SavedTunnel(id: "t1", name: "DE-1", endpoint: "203.0.113.166:51820", state: .connected, exitIP: "1.1.1.1")
