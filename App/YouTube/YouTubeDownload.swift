@@ -241,19 +241,20 @@ final class YouTubeDownloader {
             if let outPipe = p.standardOutput as? Pipe {
                 let fh = outPipe.fileHandleForReading
                 fh.readabilityHandler = nil
-                if let rest = try? fh.readToEnd(), !rest.isEmpty {
+                // After Stop nothing more is needed, and a helper that is still closing could hold the pipe open.
+                if !cancelled, let rest = try? fh.readToEnd(), !rest.isEmpty {
                     consume(String(decoding: rest, as: UTF8.self))
                 }
             }
             if let errPipe = p.standardError as? Pipe {
                 let fh = errPipe.fileHandleForReading
                 fh.readabilityHandler = nil
-                if let rest = try? fh.readToEnd(), !rest.isEmpty {
+                if !cancelled, let rest = try? fh.readToEnd(), !rest.isEmpty {
                     errText = String((errText + String(decoding: rest, as: UTF8.self)).suffix(6000))
                 }
             }
-            p.standardOutput = nil
-            p.standardError = nil
+            // Never set p.standardOutput/standardError here: a Process that has run throws "task already launched",
+            // and that skipped cleanup crashes the whole app at the next mouse move. Letting go of `process` closes them.
         }
         if !outBuffer.isEmpty { consume("\n") }
         process = nil
