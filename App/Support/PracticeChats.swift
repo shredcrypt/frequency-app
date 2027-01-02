@@ -103,6 +103,9 @@ enum PracticeChats {
         return on
     }
 
+    /// For a check that needs a library in a state of its own (unread messages, a mail account).
+    static func prepare(_ statements: String) -> Bool { on && sql(statements) }
+
     // MARK: the made-up engine
 
     /// The answer to a request about a practice chat; nil: not about one (or only about this Mac's own list, like

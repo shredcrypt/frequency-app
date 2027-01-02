@@ -78,7 +78,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if AppHome.isTestApp(AppHome.bundleID),
            args.contains("--check-studio-mode") || args.contains("--check-snooper") || args.contains("--capture-visuals") || args.contains("--check-all-features")
-            || args.contains("--check-autofill-dismiss") || args.contains("--check-save-login") || args.contains("--check-paste") || args.contains("--check-send-files") || args.contains("--check-chat-bottom") || args.contains("--check-chat-open") || args.contains("--check-box-top") || args.contains("--check-ai-drafts") || args.contains("--check-youtube-defaults")
+            || args.contains("--check-autofill-dismiss") || args.contains("--check-save-login") || args.contains("--check-paste") || args.contains("--check-send-files") || args.contains("--check-chat-bottom") || args.contains("--check-chat-open") || args.contains("--check-box-top") || args.contains("--check-copy") || args.contains("--check-mark-read") || args.contains("--check-ai-drafts") || args.contains("--check-youtube-defaults")
             || args.contains("--check-link-open") || args.contains("--check-tab-drag") || args.contains("--check-shrink") || args.contains("--check-clean")
             || args.contains("--check-agent-tasks") || args.contains("--check-popup") || args.contains("--check-video-play") || args.contains("--check-browse-energy") || args.contains("--check-real-video") || args.contains("--check-vpn-isolation")
             || args.contains("--check-update") || args.contains("--check-update-refuse") || args.contains("--check-update-after") || args.contains("--check-update-quit")
@@ -195,6 +195,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ChatBottomCheck.runIfAsked()
         ChatOpenCheck.runIfAsked()
         BoxTopCheck.runIfAsked()
+        MessageCopyCheck.runIfAsked()
+        MarkAllReadCheck.runIfAsked()
         ChromeImportCheck.runIfAsked()
         YouTubeDefaultsCheck.runIfAsked()
         LinkOpenCheck.runIfAsked()

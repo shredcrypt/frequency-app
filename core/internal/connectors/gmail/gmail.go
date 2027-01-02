@@ -14,6 +14,7 @@ import (
 	"net/mail"
 	"net/url"
 	"strconv"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -613,6 +614,23 @@ func (g *Connector) modifyThread(ctx context.Context, threadID string, add, remo
 
 func (g *Connector) MarkRead(ctx context.Context, threadID string) error {
 	return g.modifyThread(ctx, threadID, nil, []string{"UNREAD"})
+}
+
+// MarkManyRead marks whole threads read, 1000 emails per request (Gmail's limit for batchModify).
+func (g *Connector) MarkManyRead(ctx context.Context, threadIDs []string) error {
+	if g.c == nil {
+		return errors.New("not signed in")
+	}
+	ids, err := g.sink.Store().RemoteMessageIDs(ctx, g.acct.ID, threadIDs)
+	if err != nil {
+		return err
+	}
+	for chunk := range slices.Chunk(ids, 1000) {
+		if err := g.c.post(ctx, "messages/batchModify", map[string]any{"ids": chunk, "removeLabelIds": []string{"UNREAD"}}, nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (g *Connector) SetUnread(ctx context.Context, threadID string, unread bool) error {

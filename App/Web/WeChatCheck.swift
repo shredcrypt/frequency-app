@@ -135,6 +135,15 @@ enum WeChatCheck {
         _ = await js("message(false); 1")
         check("notification_without_the_pages_own", await wait(8) { posted() == before + 1 }, "\(posted() - before), unread \(ig.unread[id] ?? -1)")
 
+        // "Mark Everything as Read" takes the number away here; the page goes on counting them.
+        let had = ig.unread[id] ?? -1
+        check("number_cleared", ig.clearUnread([id]) == 1 && ig.unread[id] == 0, "\(had) → \(ig.unread[id] ?? -1)")
+        try? await Task.sleep(for: .seconds(4))
+        check("number_stays_away", ig.unread[id] == 0, "\(ig.unread[id] ?? -1)")
+        _ = await js("message(false); 1")
+        check("a_new_message_shows_again", await wait { ig.unread[id] == 1 }, "\(ig.unread[id] ?? -1)")
+        try? await Task.sleep(for: .seconds(7)) // its notification
+
         for (button, name) in [("direct", "a link that is a download"), ("pop", "a link that opens a window")] {
             let old = Set(downloads.items.map(\.id)), windows = NSApp.windows.count
             _ = await js("document.getElementById('\(button)').click(); 1")

@@ -234,6 +234,7 @@ targets:
       - path: App/Web/EnergyForecast.swift
       - path: App/Web/TunnelPolicy.swift
       - path: App/Web/WeChatPolicy.swift
+      - path: App/Web/ClearedCount.swift
       - path: App/Agent/AgentJob.swift
       - path: App/Agent/AgentMailText.swift
       - path: App/AI/BoundedFileRead.swift

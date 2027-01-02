@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
+	"strings"
 )
 
 // MailMeta is the email-specific part of a message row (kind = "email").
@@ -145,6 +147,37 @@ const (
 	MailFlagTrash = 8
 	MailFlagInbox = 16
 )
+
+// RemoteMessageIDs lists the service's own ids of every message in these chats.
+func (s *Store) RemoteMessageIDs(ctx context.Context, accountID int64, chatRemoteIDs []string) ([]string, error) {
+	var out []string
+	for chunk := range slices.Chunk(chatRemoteIDs, 500) {
+		args := []any{accountID}
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		rows, err := s.DB.QueryContext(ctx, `
+			SELECT m.remote_id FROM messages m JOIN chats c ON c.id = m.chat_id
+			WHERE c.account_id = ? AND c.remote_id IN (`+strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")+`)
+			AND m.remote_id IS NOT NULL AND m.remote_id != ''`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out = append(out, id)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
 
 // RecomputeMailThread derives unread/archived/mail_flags for a mail thread from its messages' labels,
 // so Gmail (or the IMAP server) stays the source of truth.

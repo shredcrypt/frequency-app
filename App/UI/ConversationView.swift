@@ -151,15 +151,27 @@ struct MessageBubble: View {
 
     private var canInteract: Bool { MessageActions.interactive(chat.network) && !message.deleted && message.remoteID != nil && !message.remoteID!.isEmpty }
 
+    private var canCopy: Bool { MessageCopy.canCopyText(message) || MessageCopy.canCopyFiles(message) }
+
+    /// The free room next to the bubble. The buttons and "Copied" always have their place here, so a long message
+    /// doesn't get narrower (and jump) when the pointer comes near.
+    private var beside: some View {
+        Spacer(minLength: CGFloat(92).z)
+            .overlay(alignment: message.isFromMe ? .trailing : .leading) {
+                if let now = MessageCopy.shared.shown, now.message == message.id {
+                    MessageCopiedLabel(phase: now.phase)
+                } else if hovering {
+                    MessageHoverActions(message: message, chatID: chat.id, canInteract: canInteract)
+                }
+            }
+    }
+
     var body: some View {
         let r = message.replyTo
         let quoted: MessageRow? = resolvedQuote ?? remoteQuote
 
         HStack(alignment: .center, spacing: 6) {
-            if message.isFromMe {
-                Spacer(minLength: 24)
-                if hovering && canInteract { MessageHoverActions(message: message, chatID: chat.id) }
-            }
+            if message.isFromMe { beside }
             MessageBubbleCard(
                 message: message,
                 chat: chat,
@@ -168,13 +180,10 @@ struct MessageBubble: View {
                 canInteract: canInteract,
                 quoted: quoted
             )
-            if !message.isFromMe {
-                if hovering && canInteract { MessageHoverActions(message: message, chatID: chat.id) }
-                Spacer(minLength: 24)
-            }
+            if !message.isFromMe { beside }
         }
         .padding(.vertical, StudioMode.shared.showChrome ? 0.5 : 1)
-        .modifier(BubbleInteractionModifier(enabled: canInteract, hovering: $hovering) {
+        .modifier(BubbleInteractionModifier(hover: canInteract || canCopy, doubleTap: canInteract, hovering: $hovering) {
             model.react(message.id, "❤️")
         })
         .background {
@@ -190,42 +199,54 @@ struct MessageBubble: View {
 }
 
 private struct BubbleInteractionModifier: ViewModifier {
-    let enabled: Bool
+    let hover: Bool
+    let doubleTap: Bool
     @Binding var hovering: Bool
     let onDoubleTap: () -> Void
 
     func body(content: Content) -> some View {
-        if enabled {
+        if doubleTap {
             content
                 .contentShape(Rectangle())
                 .onHover { hovering = $0 }
                 .onTapGesture(count: 2, perform: onDoubleTap)
+        } else if hover {
+            content
+                .contentShape(Rectangle())
+                .onHover { hovering = $0 }
         } else {
             content
         }
     }
 }
 
-/// Hover bar: react + reply (right-click on text shows text options, so these live here).
+/// Hover bar: copy on every message, react and reply where the app has them.
 private struct MessageHoverActions: View {
     @Environment(AppModel.self) private var model
     let message: MessageRow
     let chatID: Int64
+    let canInteract: Bool
 
     var body: some View {
         HStack(spacing: 2) {
-            Menu {
-                ForEach(["👍", "❤️", "😂", "😮", "😢", "🙏", "🔥", "🎉"], id: \.self) { e in Button(e) { model.react(message.id, e) } }
-                if message.reactions.contains(where: { $0.from_me }) { Divider(); Button("Remove My Reaction") { model.react(message.id, "") } }
-            } label: { Image(systemName: "face.smiling").font(.app(13)) }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            .help("React (or double-click the message for ❤️)")
-            Button { model.replyingTo[chatID] = message } label: { Image(systemName: "arrowshape.turn.up.left").font(.app(13)) }
-                .buttonStyle(.borderless).help("Reply")
+            MessageCopyButton(message: message)
+            if canInteract { interact }
         }
-        .padding(.horizontal, 6).padding(.vertical, 3)
+        .padding(.horizontal, 3)
         .background(.regularMaterial, in: Capsule())
         .foregroundStyle(.secondary)
+        .fixedSize()
+    }
+
+    @ViewBuilder private var interact: some View {
+        Menu {
+            ForEach(["👍", "❤️", "😂", "😮", "😢", "🙏", "🔥", "🎉"], id: \.self) { e in Button(e) { model.react(message.id, e) } }
+            if message.reactions.contains(where: { $0.from_me }) { Divider(); Button("Remove My Reaction") { model.react(message.id, "") } }
+        } label: { Image(systemName: "face.smiling").font(.app(13)) }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+        .help("React (or double-click the message for ❤️)")
+        Button { model.replyingTo[chatID] = message } label: { Image(systemName: "arrowshape.turn.up.left").font(.app(13)).modifier(HoverTarget()) }
+            .buttonStyle(.borderless).help("Reply")
     }
 }
 
@@ -334,10 +355,7 @@ private struct MessageBubbleCard: View {
         }
         if canUnsend { Button("Unsend…", role: .destructive) { confirmUnsend = true } }
         if canInteract || canUnsend { Divider() }
-        Button("Copy") {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(message.body, forType: .string)
-        }
+        MessageCopyItems(message: message)
     }
 }
 
@@ -350,6 +368,7 @@ struct BubbleText: View {
         Text(LinkifiedText.make(message.body))
             .font(.app(13))
             .textSelection(.enabled)
+            .overlay { MessageMenuOnText() }
             .tint(message.isFromMe ? .white : .accentColor)
             .padding(.horizontal, 11).padding(.vertical, 7)
             .foregroundStyle(message.isFromMe ? .white : .primary)

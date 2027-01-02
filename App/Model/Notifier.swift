@@ -262,6 +262,16 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         center.removePendingNotificationRequests(withIdentifiers: [id])
     }
 
+    /// The same for a web account, when its number is cleared here.
+    @MainActor
+    func clear(webAccount id: UUID) {
+        let mine = id.uuidString
+        center.getDeliveredNotifications { [center] list in
+            let ids = list.filter { $0.request.content.userInfo["profile"] as? String == mine }.map(\.request.identifier)
+            if !ids.isEmpty { center.removeDeliveredNotifications(withIdentifiers: ids) }
+        }
+    }
+
     /// Read on any device, or opened here: remove its notifications, like the phone apps do.
     @MainActor
     func clear(chatID: Int64) {

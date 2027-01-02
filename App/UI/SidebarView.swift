@@ -155,6 +155,10 @@ struct SidebarView: View {
                 onClose: TabContextMenu.isClosable(tab) ? { TabContextMenu.close(tab, model: model) } : nil
             )
         } else {
+            if filter.hasUnread {
+                MarkAllReadItems(filter: filter, via: "sidebar_menu", everyApp: true)
+                Divider()
+            }
             if let id = model.sidebarTabID(for: filter) {
                 Button("Move to Top Bar") { model.moveTabToTop(id) }
             }
@@ -200,6 +204,7 @@ struct SidebarView: View {
                     default: SidebarRow(filter: .archive, title: "Archive", symbol: "archivebox", count: nil)
                     }
                 }
+                .markAllReadMenu(["all": .all, "work": .work, "personal": .personal, "low": .lowPriority][key] ?? .archive)
                 .reorderable("inbox:" + key, dragging: $dragging, externalDrop: tabDropHandler) { from, to in
                     let saved = inboxRaw.split(separator: ",").map(String.init)
                     let full = saved + ["all", "work", "personal", "low", "archive"].filter { !saved.contains($0) }

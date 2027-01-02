@@ -92,11 +92,13 @@ struct MailFolderGroup<AccountRow: View>: View {
                 .accessibilityLabel(isOpen ? "Hide \(folder.name) accounts" : "Show \(folder.name) accounts")
                 SidebarRow(filter: MailFolder.filter(folder.id, account: nil), title: folder.id == "INBOX" ? "All Inboxes" : folder.name,
                            symbol: folder.symbol, count: folder.id == "INBOX" ? model.mailUnread : nil)
+                    .markAllReadMenu(MailFolder.filter(folder.id, account: nil))
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             if isOpen {
                 ForEach(accounts) { a in
                     accountRow(a, MailFolder.filter(folder.id, account: a.id)).padding(.leading, 14)
+                        .markAllReadMenu(MailFolder.filter(folder.id, account: a.id))
                 }
             }
         }

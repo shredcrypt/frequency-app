@@ -6,9 +6,8 @@ enum AgentMailText {
     /// Avoids regex backtracking (ReDoS) and quadratic re-scanning on unclosed comments/tags,
     /// skips `<head>`/`<script>`/`<style>` blocks and comments without letting unclosed tags
     /// erase the rest of the message, respects quoted attributes, and decodes entities in one pass.
-    static func stripHTML(_ html: String) -> String {
-        let maxScanScalars = 512_000
-        let maxOutChars = 6001 // keep 1 extra char so callers can detect truncation at 6000
+    /// The default length keeps 1 extra character, so callers can detect truncation at 6000.
+    static func stripHTML(_ html: String, maxScanScalars: Int = 512_000, maxOutChars: Int = 6001) -> String {
         let scalars = Array(html.unicodeScalars.prefix(maxScanScalars))
         let count = scalars.count
 

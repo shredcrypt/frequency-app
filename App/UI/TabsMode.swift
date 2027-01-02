@@ -632,6 +632,8 @@ struct TabContextMenu: View {
     private var via: String { location == .sidebar ? "sidebar_menu" : "tab_menu" }
 
     var body: some View {
+        MarkAllReadItems(filter: tab.filter, via: via, everyApp: tab.filter.hasUnread)
+        if tab.filter.hasUnread { Divider() }
         bookmarkItem
         instagramItems
         webPageItems

@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -673,6 +674,46 @@ func (s *Store) SetChatFlags(ctx context.Context, chatID int64, f ChatFlags) err
 func (s *Store) MarkChatRead(ctx context.Context, chatID int64) error {
 	_, err := s.DB.ExecContext(ctx, `UPDATE chats SET unread = 0, marked_unread = 0 WHERE id = ? AND (unread != 0 OR marked_unread != 0)`, chatID)
 	return err
+}
+
+// MarkChatsRead clears many chats at once and returns the ones that really were unread.
+func (s *Store) MarkChatsRead(ctx context.Context, ids []int64) ([]Chat, error) {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var out []Chat
+	for chunk := range slices.Chunk(ids, 500) {
+		marks := strings.TrimSuffix(strings.Repeat("?,", len(chunk)), ",")
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		const unread = ` AND (unread != 0 OR marked_unread != 0)`
+		rows, err := tx.QueryContext(ctx, `SELECT id, account_id, remote_id, kind, title FROM chats WHERE id IN (`+marks+`)`+unread, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var c Chat
+			if err := rows.Scan(&c.ID, &c.AccountID, &c.RemoteID, &c.Kind, &c.Title); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out = append(out, c)
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE chats SET unread = 0, marked_unread = 0 WHERE id IN (`+marks+`)`+unread, args...); err != nil {
+			return nil, err
+		}
+	}
+	return out, tx.Commit()
 }
 
 // ---- messages ----

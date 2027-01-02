@@ -580,17 +580,26 @@ func (e *Engine) Handle(method string, params json.RawMessage) (any, error) {
 		if err != nil {
 			return nil, nil
 		}
-		v, _, _ := e.store.Setting(ctx, "privacy.send_read_receipts")
-		priv, _, _ := e.store.Setting(ctx, fmt.Sprintf("noreceipts:%d", p.ChatID))
-		if p.Private || priv == "1" {
-			return nil, nil
-		}
-		if chat.Kind == "mail_thread" || v != "false" { // mail read state isn't a receipt
+		if !p.Private && e.mayTellRead(ctx, chat) {
 			if c := e.connector(chat.AccountID); c != nil {
 				go func() { _ = c.MarkRead(context.Background(), chat.RemoteID) }()
 			}
 		}
 		return nil, nil
+
+	case "chats.markAllRead":
+		p, err := decode[struct {
+			ChatIDs []int64 `json:"chat_ids"`
+			Private bool    `json:"private"` // clear the badges here only; people aren't told (mail still is: nobody sees that)
+		}](params)
+		if err != nil {
+			return nil, err
+		}
+		n, err := e.markAllRead(ctx, p.ChatIDs, p.Private)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"marked": n}, nil
 
 	case "chat.setFlags":
 		p, err := decode[struct {

@@ -133,11 +133,16 @@ extension Database {
                 mutedUntil: r.int(13), lowPriority: r.bool(14), space: r.string(15), draft: r.string(16), avatarPath: r.optString(17))
     }
 
-    func chats(filter: InboxFilter, mailCategory: MailCategory = .all, limit: Int = 400) -> [ChatRow] {
+    func chats(filter: InboxFilter, mailCategory: MailCategory = .all, limit: Int = 400, unreadOnly: Bool = false) -> [ChatRow] {
         guard filter.isChatFilter else { return [] }
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         var whereSQL = "a.enabled = 1 AND c.last_ts > 0 AND c.snooze_until <= ?"
         var args: [Any?] = [now]
+        if unreadOnly {
+            whereSQL = "a.enabled = 1 AND c.snooze_until <= ? AND (c.unread > 0 OR c.marked_unread = 1)"
+            // The numbers of these two count snoozed ones, so they are included: the number has to go to 0.
+            if filter == .mail || filter == .lowPriority { args = [Int64.max] }
+        }
         // Chat views leave email out (it has its own Mail view); Work shows both.
         let noMail = " AND c.kind != 'mail_thread'"
         let normal = " AND +c.low_priority = 0" // low-priority chats live in their own section; unary + preserves pinned-first index ordering
@@ -197,6 +202,22 @@ extension Database {
         LIMIT ?
         """
         return queryLogged("chats", sql, args, map: Self.mapChatRow)
+    }
+
+    /// Everything unread in a tab, however far back.
+    func unreadChatIDs(in filter: InboxFilter) -> [Int64] {
+        chats(filter: filter, limit: Int(Int32.max), unreadOnly: true).map(\.id)
+    }
+
+    /// Everything unread in every app, mail and low-priority chats too. Archived and snoozed chats stay as they are.
+    func unreadChatIDsEverywhere(workOnly: Bool) -> [Int64] {
+        let sql = """
+        SELECT c.id FROM chats c JOIN accounts a ON a.id = c.account_id
+        WHERE a.enabled = 1 AND c.archived = 0 AND (c.unread > 0 OR c.marked_unread = 1)
+          AND (c.kind = 'mail_thread' OR c.snooze_until <= ?)
+          AND (? = 0 OR COALESCE(c.space_override, a.space) = 'work')
+        """
+        return queryLogged("unreadEverywhere", sql, [Int64(Date().timeIntervalSince1970 * 1000), workOnly ? 1 : 0]) { $0.int(0) }
     }
 
     func chat(_ id: Int64) -> ChatRow? {

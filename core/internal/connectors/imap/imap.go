@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -453,6 +454,35 @@ func (m *Connector) withInbox(ctx context.Context, fn func(*client.Client) error
 
 func (m *Connector) MarkRead(ctx context.Context, chatRemoteID string) error {
 	return m.SetUnread(ctx, chatRemoteID, false)
+}
+
+// MarkManyRead marks whole threads read over one connection instead of one each.
+func (m *Connector) MarkManyRead(ctx context.Context, chatRemoteIDs []string) error {
+	ids, err := m.sink.Store().RemoteMessageIDs(ctx, m.acct.ID, chatRemoteIDs)
+	if err != nil {
+		return err
+	}
+	var uids []uint32
+	for _, id := range ids {
+		if s, ok := strings.CutPrefix(id, "uid:"); ok {
+			if u, err := strconv.ParseUint(s, 10, 32); err == nil {
+				uids = append(uids, uint32(u))
+			}
+		}
+	}
+	if len(uids) == 0 {
+		return nil
+	}
+	return m.withInbox(ctx, func(c *client.Client) error {
+		for chunk := range slices.Chunk(uids, 500) { // servers limit how long one command may be
+			seq := new(goimap.SeqSet)
+			seq.AddNum(chunk...)
+			if err := c.UidStore(seq, goimap.FormatFlagsOp(goimap.AddFlags, true), []interface{}{goimap.SeenFlag}, nil); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 func (m *Connector) SetUnread(ctx context.Context, chatRemoteID string, unread bool) error {

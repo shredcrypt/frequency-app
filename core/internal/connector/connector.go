@@ -89,6 +89,11 @@ type FlagSyncer interface {
 	SetUnread(ctx context.Context, chatRemoteID string, unread bool) error
 }
 
+// ManyReader is implemented by networks that can mark many chats read in one go (mail).
+type ManyReader interface {
+	MarkManyRead(ctx context.Context, chatRemoteIDs []string) error
+}
+
 // BodyFetcher downloads a message's full content on demand (mail bodies are fetched when opened).
 type BodyFetcher interface {
 	FetchBody(ctx context.Context, messageID int64) (store.MailBody, error)

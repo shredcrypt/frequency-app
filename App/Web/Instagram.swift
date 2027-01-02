@@ -63,6 +63,9 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
 
     private(set) var profiles: [IGProfile] = []
     private(set) var unread: [UUID: Int] = [:]
+    /// What the sites themselves say, less what was cleared with "Mark Everything as Read" (`unread` is what's left).
+    @ObservationIgnored private var siteCounts: [UUID: ClearedCount] = [:]
+    private static let clearedKey = "ig.clearedUnread"
     @ObservationIgnored private(set) var webViews: [UUID: WKWebView] = [:]
     @ObservationIgnored private var viewToProfile: [ObjectIdentifier: UUID] = [:]
     @ObservationIgnored private var lastShown: [UUID: Date] = [:]
@@ -744,6 +747,8 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
         sharedUseToNote.remove(id)
         profiles.removeAll { $0.id == id }
         unread[id] = nil
+        siteCounts[id] = nil
+        saveCleared(id, 0)
         lastShown[id] = nil
         lastSend[id] = nil
         lastRich[id] = nil
@@ -1076,9 +1081,12 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
     }
 
     /// quiet: the site's own "no notifications" is on, so only the number changes.
-    private func gotUnread(_ id: UUID, _ n: Int, quiet: Bool = false) {
+    private func gotUnread(_ id: UUID, _ siteSays: Int, quiet: Bool = false) {
         let old = unread[id] ?? 0
-        unread[id] = n
+        var count = siteCount(id)
+        count.report(siteSays)
+        keep(count, id)
+        let n = count.shown
         let lookingAtIt = id == visible && NSApp.isActive
         let justSent = Date().timeIntervalSince(lastSend[id] ?? .distantPast) < 10
         guard n > old, !quiet, !lookingAtIt, !justSent, let p = profiles.first(where: { $0.id == id }) else { return }
@@ -1091,6 +1099,47 @@ final class InstagramProfiles: NSObject, WKScriptMessageHandler {
         }
         countNotice[id] = w
         DispatchQueue.main.asyncAfter(deadline: .now() + 3, execute: w)
+    }
+
+    // MARK: "Mark Everything as Read"
+
+    private func siteCount(_ id: UUID) -> ClearedCount {
+        siteCounts[id] ?? ClearedCount(cleared: (UserDefaults.standard.dictionary(forKey: Self.clearedKey) as? [String: Int])?[id.uuidString] ?? 0)
+    }
+
+    private func keep(_ count: ClearedCount, _ id: UUID) {
+        let was = siteCount(id).cleared
+        siteCounts[id] = count
+        if unread[id] != count.shown { unread[id] = count.shown }
+        if was != count.cleared { saveCleared(id, count.cleared) }
+    }
+
+    /// Kept over a restart, or the cleared number would be back when the page loads again.
+    private func saveCleared(_ id: UUID, _ n: Int) {
+        var all = UserDefaults.standard.dictionary(forKey: Self.clearedKey) as? [String: Int] ?? [:]
+        all[id.uuidString] = n > 0 ? n : nil
+        UserDefaults.standard.set(all, forKey: Self.clearedKey)
+    }
+
+    /// The page is being opened (again): see `ClearedCount`.
+    func pageOpening(_ id: UUID) {
+        var count = siteCount(id)
+        count.pageOpening()
+        siteCounts[id] = count
+    }
+
+    /// Takes the number away here. Nothing is pressed or read on the site. Returns how many accounts had one.
+    @discardableResult
+    func clearUnread(_ ids: [UUID]) -> Int {
+        let mine = ids.filter { (unread[$0] ?? 0) > 0 }
+        for id in mine {
+            countNotice[id]?.cancel()
+            var count = siteCount(id)
+            count.clear()
+            keep(count, id)
+            Notifier.shared.clear(webAccount: id)
+        }
+        return mine.count
     }
 
     /// What a WeChat page says about itself (see `WeChatPolicy.pageJS`). WeChat ends web sign-ins by itself after a while,
@@ -1505,6 +1554,8 @@ struct InstagramSidebarSection: View {
                     if let f = UUID(uuidString: String(from.dropFirst(3))), let t = UUID(uuidString: String(to.dropFirst(3))) { ig.move(f, to: t) }
                 }
                 .contextMenu {
+                    MarkAllReadItems(filter: .instagram(p.id), via: "sidebar_menu", everyApp: true)
+                    Divider()
                     Button("Rename…") { renaming = p.id; newName = p.name }
                     Picker("Space", selection: Binding(get: { p.space }, set: { ig.setSpace(p.id, $0) })) {
                         Text("Personal").tag("personal")

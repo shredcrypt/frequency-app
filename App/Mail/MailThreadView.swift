@@ -120,6 +120,7 @@ private struct MailMessageBlock: View {
     let bodyLoader: (Int64) async throws -> Any?
     @Binding var expanded: Bool
 
+    @Environment(AppModel.self) private var model
     @State private var body_: MailBodyData?
     @State private var loading = false
     @State private var loadError: String?
@@ -134,6 +135,8 @@ private struct MailMessageBlock: View {
                 MailHeader(message: message, info: info, chat: chat,
                            onCollapse: { expanded = false })
                 .padding(.horizontal, 18).padding(.vertical, 10)
+                .contentShape(Rectangle())
+                .contextMenu { Button("Copy Email") { copyEmail() } }
                 Divider()
                 content
                 if let b = body_ {
@@ -148,11 +151,12 @@ private struct MailMessageBlock: View {
                 }
                 Divider()
                 MailActionBar(chat: chat, message: message, info: info,
-                              showHTML: $showHTML, hasHTML: !(body_?.html.isEmpty ?? true))
+                              showHTML: $showHTML, hasHTML: !(body_?.html.isEmpty ?? true), onCopy: copyEmail)
             } else {
                 CollapsedMailRow(message: message, info: info)
                     .contentShape(Rectangle())
                     .onTapGesture { expanded = true }
+                    .contextMenu { Button("Copy Email") { copyEmail() } }
             }
         }
         .task(id: expanded) {
@@ -199,6 +203,22 @@ private struct MailMessageBlock: View {
             .environment(\.openURL, OpenURLAction { url in
                 MailRenderer.confirmOpen(url); return .handled
             })
+    }
+
+    /// The whole email as plain words: what you read, without the sender's layout and its tracking pictures.
+    private func copyEmail() {
+        Task {
+            var b = body_
+            if b == nil {
+                do { b = MailBodyData(try await bodyLoader(message.id)) } catch {
+                    AppLog.write("copy: message=\(message.id) kind=email failed: \(error.localizedDescription)")
+                    model.notice = "Couldn't copy this email: \(error.localizedDescription). Your clipboard is as it was."
+                    return
+                }
+            }
+            let text = await b?.copyable() ?? ""
+            MessageCopy.shared.copy(text: text.isEmpty ? message.body : text, of: message.id, kind: "email")
+        }
     }
 
     private func loadBody() async {
@@ -255,6 +275,16 @@ struct MailBodyData {
     var html = ""
     var attachments: [Att] = []
     struct Att: Hashable { let name, mime, ref: String; let size: Int64; let inline: Bool }
+
+    /// The words of the email. Many senders write only a web page, so then the words are taken out of that.
+    func copyable() async -> String {
+        let plain = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !plain.isEmpty || html.isEmpty { return plain }
+        let html = html
+        return await Task.detached(priority: .userInitiated) {
+            AgentMailText.stripHTML(html, maxScanScalars: 8_000_000, maxOutChars: 1_000_000).trimmingCharacters(in: .whitespacesAndNewlines)
+        }.value
+    }
 
     init(_ any: Any?) {
         guard let d = any as? [String: Any] else { return }
@@ -415,9 +445,9 @@ struct AttachmentStrip: View {
                 ForEach(attachments, id: \.self) { a in
                     Button {
                         Task {
-                            if let r = try? await model.core.call("mail.attachment", ["message_id": messageID, "ref": a.ref, "name": a.name]) as? [String: Any],
-                               let p = r["path"] as? String {
-                                NSWorkspace.shared.open(URL(fileURLWithPath: p))
+                            do { NSWorkspace.shared.open(try await file(a)) } catch {
+                                AppLog.write("mail: attachment of message \(messageID) didn't open — \(error.localizedDescription)")
+                                model.notice = "Couldn't open this attachment: \(error.localizedDescription)"
                             }
                         }
                     } label: {
@@ -425,9 +455,19 @@ struct AttachmentStrip: View {
                             .font(.app(12)).padding(.horizontal, 10).padding(.vertical, 6)
                             .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
                     }.buttonStyle(.plain)
+                    .contextMenu {
+                        Button("Copy File") { MessageCopy.shared.copyFiles(of: messageID, kind: a.mime) { [try await file(a)] } }
+                    }
                 }
             }.padding(.horizontal, 18).padding(.vertical, 8)
         }
+    }
+
+    /// The attachment on this Mac, downloaded first if needed.
+    private func file(_ a: MailBodyData.Att) async throws -> URL {
+        let r = try await model.core.call("mail.attachment", ["message_id": messageID, "ref": a.ref, "name": a.name]) as? [String: Any]
+        guard let p = r?["path"] as? String, !p.isEmpty else { throw MessageCopy.Problem("the app didn't get a file back") }
+        return URL(fileURLWithPath: p)
     }
 }
 
@@ -438,6 +478,7 @@ struct MailActionBar: View {
     let info: MailInfo?
     @Binding var showHTML: Bool
     let hasHTML: Bool
+    let onCopy: () -> Void
     var body: some View {
         HStack {
             Button { model.compose(.reply(chat: chat, message: message, info: info, all: false)) } label: {
@@ -452,6 +493,14 @@ struct MailActionBar: View {
                 Label("Forward", systemImage: "arrowshape.turn.up.right")
             }
             .keyboardShortcut("f", modifiers: [.command, .shift])
+            Button(action: onCopy) {
+                if let now = MessageCopy.shared.shown, now.message == message.id, now.phase == .done {
+                    Label("Copied", systemImage: "checkmark")
+                } else {
+                    Label("Copy", systemImage: "doc.on.doc")
+                }
+            }
+            .help("Copy the whole email as text")
             Spacer()
             if hasHTML {
                 Toggle("Plain text", isOn: Binding(get: { !showHTML }, set: { showHTML = !$0 }))

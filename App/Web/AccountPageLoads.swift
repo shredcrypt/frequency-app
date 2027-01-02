@@ -85,6 +85,7 @@ final class AccountPageLoads: NSObject, WKNavigationDelegate {
         guard let id = account(web) else { return }
         loading[id] = web.url
         failed[id] = nil
+        InstagramProfiles.shared.pageOpening(id)
     }
 
     func webView(_ web: WKWebView, didFinish navigation: WKNavigation!) {
