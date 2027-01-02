@@ -751,8 +751,26 @@ final class AgentRun: NSObject, WKNavigationDelegate, WKUIDelegate {
             mainFrame: navigationResponse.isForMainFrame, statusCode: http?.statusCode,
             contentDisposition: http?.value(forHTTPHeaderField: "Content-Disposition"),
             canShowMIMEType: navigationResponse.canShowMIMEType)
-        // A background read never saves a file.
-        decisionHandler(choice == .download ? .cancel : .allow)
+        decisionHandler(choice == .download ? (savesFiles(webView) ? .download : .cancel) : .allow)
+    }
+
+    /// A Download button: saved while the person is using the page, otherwise left alone. Without this WebKit opened
+    /// the file in place of the page, so nothing was saved and the file's text (a new key, say) went back in the answer.
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
+        guard action.shouldPerformDownload else { return decisionHandler(.allow) }
+        if savesFiles(webView) { return decisionHandler(.download) }
+        AppLog.write("agent: left a file the page offered unsaved")
+        decisionHandler(.cancel)
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { BrowserDownloads.shared.take(download) }
+
+    func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) { BrowserDownloads.shared.take(download) }
+
+    /// A background read never saves a file. Accounts with their own VPN tunnel don't either, like their pop-ups.
+    private func savesFiles(_ webView: WKWebView) -> Bool {
+        task.handoff != nil && webView.configuration.websiteDataStore.proxyConfigurations.isEmpty
     }
 
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration, for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {

@@ -104,6 +104,14 @@ final class PopupWindows: NSObject, WKUIDelegate, WKNavigationDelegate, NSWindow
         decisionHandler(WeChatPage.policy(for: response))
     }
 
+    /// A Download button inside the window: save the file, don't open it in place of the page.
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
+                 decisionHandler: @escaping @MainActor @Sendable (WKNavigationActionPolicy) -> Void) {
+        decisionHandler(action.shouldPerformDownload && webView.configuration.websiteDataStore.proxyConfigurations.isEmpty ? .download : .allow)
+    }
+
+    func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) { BrowserDownloads.shared.take(download) }
+
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
         BrowserDownloads.shared.take(download)
         if webView.backForwardList.currentItem == nil { close(webView) } // it never showed a page

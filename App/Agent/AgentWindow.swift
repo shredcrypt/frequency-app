@@ -257,6 +257,9 @@ private struct AgentHandoffView: View {
     let page: AgentPage?
     let pageVersion: Int
     @State private var lock = AppLock.shared
+    @State private var downloads = BrowserDownloads.shared
+    /// The newest file when this turn began: only one saved after it is shown.
+    @State private var earlier = BrowserDownloads.shared.items.first?.id
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -271,6 +274,10 @@ private struct AgentHandoffView: View {
                 AgentLiveHost(page: page, interactive: true)
                     .id("\(handoff.id)-\(pageVersion)")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                if let file = downloads.items.first, file.id != earlier {
+                    Label(file.text, systemImage: file.symbol)
+                        .font(.callout)
+                }
                 AgentNotePictureRow(pictures: handoff.pictures)
                 HStack(spacing: 8) {
                     AgentNoteField(text: $handoff.note, pictures: handoff.pictures)

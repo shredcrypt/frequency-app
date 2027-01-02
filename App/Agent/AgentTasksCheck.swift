@@ -57,7 +57,7 @@ enum AgentTasksCheck {
         for lane in activity.pauses.keys { activity.resume(lane: lane) }
 
         // One part alone, each about a minute.
-        let parts = ["--only-typing", "--only-waiting", "--only-moving", "--only-switches", "--only-human", "--only-gentle", "--only-holding", "--only-note", "--only-tasks"].filter { CommandLine.arguments.contains($0) }
+        let parts = ["--only-typing", "--only-waiting", "--only-moving", "--only-switches", "--only-human", "--only-gentle", "--only-holding", "--only-note", "--only-saving", "--only-tasks"].filter { CommandLine.arguments.contains($0) }
         // Each is a part of its own, so they can run at the same time (each in a home folder of its own).
         if !parts.isEmpty, !parts.contains("--only-tasks") {
             if parts.contains("--only-typing") { await clicksAndTyping(script, check) }
@@ -68,6 +68,7 @@ enum AgentTasksCheck {
             if parts.contains("--only-gentle") { await gentleLoads(script, check, out) }
             if parts.contains("--only-holding") { await holding(script, check) }
             if parts.contains("--only-note") { await notePictures(script, check, out) }
+            if parts.contains("--only-saving") { await saving(script, check, out) }
             AppLog.write("check agent-tasks: finished failures=\(failures)")
             try? await Task.sleep(for: .seconds(1))
             NSApp.terminate(nil)
@@ -165,6 +166,7 @@ enum AgentTasksCheck {
             await humanChecks(script, check, out)
             await gentleLoads(script, check, out)
             await notePictures(script, check, out)
+            await saving(script, check, out)
         }
 
         AppLog.write("check agent-tasks: finished failures=\(failures)")
@@ -307,6 +309,40 @@ enum AgentTasksCheck {
         check("the_paste_menu_is_known", pasteItems.contains { $0.action == #selector(NSText.paste(_:)) }, pasteItems.map { "\($0.title) \($0.action.map(NSStringFromSelector) ?? "none")" }.joined(separator: ", "))
         check("sound_can_be_seen", own.responds(to: NSSelectorFromString("_isPlayingAudio")) && !own.playsSound, "")
         check("normal_page_is_not_held_up", d["ok"] as? Bool == true && d["handedOff"] == nil && took < 8, "\(Int(took)) s")
+    }
+
+    /// 14. A Download button (a file the page makes itself): saved during "Your turn", with the page left as it was; a
+    /// background read saves nothing and its answer never holds the file's text. Alone with `--only-saving`.
+    private static func saving(_ script: String, _ check: (String, Bool, String) -> Void, _ out: URL) async {
+        let activity = AgentActivity.shared, downloads = BrowserDownloads.shared
+        AgentPage.checkHTML = """
+        <title>Fine</title><body><p>The page</p><button id=b>Download</button><script>
+        b.onclick = () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['{"made":"up"}'], { type: 'application/json' })); a.download = 'made-up-key.json'; document.body.append(a); a.click(); a.remove() }
+        </script></body>
+        """
+        defer { AgentPage.checkHTML = nil }
+        let old = Set(downloads.items.map(\.id))
+        let read = await ask(script, ["read", "--site", "web", "--url", "https://example.com/", "--click", "#b", "--click", "wait:The page"]).1()
+        let text = read["text"] as? String ?? "\(read["error"] ?? "none")"
+        check("a_background_read_saves_nothing", Set(downloads.items.map(\.id)) == old && text.contains("The page") && !text.contains("made"), text)
+        let turn = ask(script, ["handoff", "--site", "web", "--url", "https://example.com/", "--message", "Press Download.", "--wait", "60"])
+        for _ in 0..<500 where activity.handoff == nil { try? await Task.sleep(for: .milliseconds(50)) }
+        try? await Task.sleep(for: .seconds(1))
+        _ = try? await activity.shown?.page?.web?.evaluateJavaScript("document.getElementById('b').click(); 1")
+        func saved() -> BrowserDownloadItem? { downloads.items.first { !old.contains($0.id) && $0.state == .done } }
+        for _ in 0..<100 where saved() == nil { try? await Task.sleep(for: .milliseconds(50)) }
+        let file = saved()?.destination
+        let inside = file.flatMap { try? String(contentsOf: $0, encoding: .utf8) } ?? "nothing"
+        check("your_turn_saves_the_file", inside == "{\"made\":\"up\"}" && file?.lastPathComponent.hasPrefix("made-up-key") == true, "\(file?.lastPathComponent ?? "no file"): \(inside)")
+        try? await Task.sleep(for: .milliseconds(500))
+        if let v = NSApp.windows.first(where: { $0.identifier?.rawValue == "agent-task" })?.contentView, let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) {
+            v.cacheDisplay(in: v.bounds, to: rep)
+            try? rep.representation(using: .png, properties: [:])?.write(to: out.appendingPathComponent("your-turn-saved.png"))
+        }
+        activity.handoff?.finish(.done)
+        let answer = await turn.1(), after = answer["text"] as? String ?? "\(answer["error"] ?? "none")"
+        check("the_page_stays", answer["ok"] as? Bool == true && after.contains("The page") && !after.contains("made"), after)
+        if let file { try? FileManager.default.removeItem(at: file) }
     }
 
     /// 13. A screenshot pasted with ⌘V into the note box of "Your turn", the bar above a tab and Pause reaches the AI.
